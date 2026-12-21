@@ -26,14 +26,17 @@ class PHMSApplication : Application() {
         database = AppDatabase.getInstance(this)
         repository = PHMSRepository(database)
         settingsRepository = SettingsRepository(this)
+        com.phms.app.notifications.FarmNotificationHelper.ensureChannel(this)
         scheduleDailyAlertWorker()
     }
 
     private fun scheduleDailyAlertWorker() {
-        val dailyRequest = PeriodicWorkRequestBuilder<DailyAlertWorker>(24, TimeUnit.HOURS).build()
+        // Run twice daily (12h) so Android Doze / OEM battery drift cannot skip a calendar day;
+        // AutoFeedingEngine deduplicates per day and catches up any missed days safely.
+        val dailyRequest = PeriodicWorkRequestBuilder<DailyAlertWorker>(12, TimeUnit.HOURS).build()
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
             "PHMSDailyAlertWorker",
-            ExistingPeriodicWorkPolicy.KEEP,
+            ExistingPeriodicWorkPolicy.UPDATE,
             dailyRequest
         )
     }

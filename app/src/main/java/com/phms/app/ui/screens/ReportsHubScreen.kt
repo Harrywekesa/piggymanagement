@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.phms.app.domain.calculator.FeedCalculator
 import com.phms.app.ui.viewmodel.MainViewModel
 import java.text.SimpleDateFormat
 import java.util.*
@@ -39,12 +40,12 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    var selectedRange by remember { mutableStateOf("This Month") }
+    var selectedRange by remember { mutableStateOf("All Time") }
     var searchQuery by remember { mutableStateOf("") }
     var showCustomDatePicker by remember { mutableStateOf(false) }
 
     val now = System.currentTimeMillis()
-    var startMs by remember { mutableStateOf(now - TimeUnit.DAYS.toMillis(30)) }
+    var startMs by remember { mutableStateOf(0L) }
     var endMs by remember { mutableStateOf(now) }
 
     val dateFormat = SimpleDateFormat("d MMM yyyy", Locale.getDefault())
@@ -196,9 +197,10 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
                                 Text("Profit & Loss Statement (${r?.periodLabel ?: selectedRange})", color = Color(0xFF4CAF50), fontWeight = FontWeight.Bold, fontSize = 15.sp)
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                 PnLRow("Sales Revenue", "KSh ${r?.pnl?.totalRevenue?.toInt() ?: 0}", positive = true)
-                                PnLRow("Feed Expenses", "– KSh ${r?.pnl?.feedCost?.toInt() ?: 0}", positive = false)
-                                PnLRow("Health & Vet Expenses", "– KSh ${r?.pnl?.healthCost?.toInt() ?: 0}", positive = false)
-                                PnLRow("Labor & Utilities (Est.)", "– KSh ${r?.pnl?.estimatedLaborCost?.toInt() ?: 0}", positive = false)
+                                PnLRow("Pig Purchases & Transport", "- KSh ${r?.pnl?.pigPurchasesCost?.toInt() ?: 0}", positive = false)
+                                PnLRow("Feed Expenses", "- KSh ${r?.pnl?.feedCost?.toInt() ?: 0}", positive = false)
+                                PnLRow("Health & Vet Medications", "- KSh ${r?.pnl?.healthCost?.toInt() ?: 0}", positive = false)
+                                PnLRow("Labor & Other Overheads", "- KSh ${r?.pnl?.overheadsCost?.toInt() ?: 0}", positive = false)
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text("NET PROFIT / LOSS", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 15.sp)
@@ -244,19 +246,25 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Box(Modifier.weight(1f)) { MetricCard("Total Active Pigs", "${r?.herd?.totalActivePigs ?: 0}", Icons.Default.Pets, Color(0xFF4CAF50)) }
-                            Box(Modifier.weight(1f)) { MetricCard("Weaners", "${r?.herd?.weanersCount ?: 0}", Icons.Default.Category, Color(0xFF2196F3)) }
-                        }
-                    }
-                    item {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Box(Modifier.weight(1f)) { MetricCard("Finishers", "${r?.herd?.finishersCount ?: 0}", Icons.Default.LocalShipping, Color(0xFFFF9800)) }
                             Box(Modifier.weight(1f)) { MetricCard("Piglets", "${r?.herd?.pigletsCount ?: 0}", Icons.Default.ChildCare, Color(0xFFE91E63)) }
                         }
                     }
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(Modifier.weight(1f)) { MetricCard("Weaners", "${r?.herd?.weanersCount ?: 0}", Icons.Default.Category, Color(0xFF2196F3)) }
+                            Box(Modifier.weight(1f)) { MetricCard("Growers", "${r?.herd?.growersCount ?: 0}", Icons.Default.TrendingUp, Color(0xFF81C784)) }
+                        }
+                    }
+                    item {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(Modifier.weight(1f)) { MetricCard("Finishers & Market", "${r?.herd?.finishersCount ?: 0}", Icons.Default.LocalShipping, Color(0xFFFF9800)) }
                             Box(Modifier.weight(1f)) { MetricCard("Sows & Gilts", "${(r?.herd?.sowsCount ?: 0) + (r?.herd?.giltsCount ?: 0)}", Icons.Default.Female, Color(0xFF9C27B0)) }
+                        }
+                    }
+                    item {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Box(Modifier.weight(1f)) { MetricCard("Breeding Boars", "${r?.herd?.boarsCount ?: 0}", Icons.Default.Male, Color(0xFF00BCD4)) }
+                            Box(Modifier.weight(1f))
                         }
                     }
                     item {
@@ -323,8 +331,24 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
                     }
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Box(Modifier.weight(1f)) { MetricCard("Feed Conversion Ratio (FCR)", String.format(Locale.getDefault(), "%.2f", r?.feedGrowth?.feedConversionRatio ?: 2.8), Icons.Default.Speed, Color(0xFF4CAF50)) }
-                            Box(Modifier.weight(1f)) { MetricCard("Avg Daily Gain (ADG)", String.format(Locale.getDefault(), "%.2f kg/day", r?.feedGrowth?.avgDailyGainKg ?: 0.45), Icons.Default.TrendingUp, Color(0xFF00BCD4)) }
+                            val fcrVal = r?.feedGrowth?.feedConversionRatio ?: 0.0
+                            val adgVal = r?.feedGrowth?.avgDailyGainKg ?: 0.0
+                            Box(Modifier.weight(1f)) {
+                                MetricCard(
+                                    "Feed Conversion Ratio (FCR)",
+                                    if (fcrVal > 0.0) String.format(Locale.getDefault(), "%.2f", fcrVal) else "--",
+                                    Icons.Default.Speed,
+                                    Color(0xFF4CAF50)
+                                )
+                            }
+                            Box(Modifier.weight(1f)) {
+                                MetricCard(
+                                    "Avg Daily Gain (ADG)",
+                                    if (adgVal > 0.0) String.format(Locale.getDefault(), "%.2f kg/day", adgVal) else "--",
+                                    Icons.Default.TrendingUp,
+                                    Color(0xFF00BCD4)
+                                )
+                            }
                         }
                     }
                     item {
@@ -358,6 +382,9 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
                                 if (activeHerdPigs.isEmpty()) {
                                     Text("No active pigs in herd.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                                 } else {
+                                    val allLogs by viewModel.feedingLogs.collectAsState()
+                                    val periodFeedLogs = remember(allLogs, startMs, endMs) { allLogs.filter { it.date in startMs..endMs } }
+                                    val stagesList by viewModel.stages.collectAsState()
                                     val pigWeightsMap by produceState<Map<Long, List<com.phms.app.data.local.entity.WeightRecordEntity>>>(initialValue = emptyMap(), key1 = activeHerdPigs) {
                                         val map = mutableMapOf<Long, List<com.phms.app.data.local.entity.WeightRecordEntity>>()
                                         activeHerdPigs.take(10).forEach { pig ->
@@ -367,14 +394,27 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
                                     }
                                     activeHerdPigs.take(10).forEach { pig ->
                                         val weights = pigWeightsMap[pig.id] ?: emptyList()
-                                        val ageWeeks = maxOf(1L, TimeUnit.MILLISECONDS.toHours(System.currentTimeMillis() - pig.birth_date) / (24 * 7))
-                                        val adg = if (weights.size >= 2) {
-                                            val days = maxOf(1L, TimeUnit.MILLISECONDS.toDays(weights.first().date - weights.last().date))
-                                            (weights.first().weight_kg - weights.last().weight_kg).coerceAtLeast(0.0) / days
-                                        } else if (weights.isNotEmpty()) {
-                                            (weights.first().weight_kg - 1.5).coerceAtLeast(0.0) / (ageWeeks * 7)
-                                        } else 0.45
-                                        val fcr = if (adg > 0) (adg * 2.7) / adg else 2.8
+                                        val ageDays = maxOf(1.0, (System.currentTimeMillis() - pig.birth_date) / 86_400_000.0)
+                                        val ageWeeks = maxOf(1L, (ageDays / 7.0).toLong())
+                                        val adg = when {
+                                            weights.size >= 2 -> {
+                                                val days = maxOf(1.0, (weights.first().date - weights.last().date) / 86_400_000.0)
+                                                (weights.first().weight_kg - weights.last().weight_kg).coerceAtLeast(0.0) / days
+                                            }
+                                            weights.isNotEmpty() -> (weights.first().weight_kg - 1.5).coerceAtLeast(0.0) / ageDays
+                                            else -> 0.0
+                                        }
+                                        val feedForPig = periodFeedLogs.sumOf { log ->
+                                            FeedCalculator.attributeFeedKgToPig(pig, log, stagesList, lifetimeStages = true)
+                                        }
+                                        val periodWeights = weights.filter { it.date in startMs..endMs }.sortedBy { it.date }
+                                        val gainKg = when {
+                                            periodWeights.size >= 2 -> (periodWeights.last().weight_kg - periodWeights.first().weight_kg).coerceAtLeast(0.0)
+                                            weights.size >= 2 -> (weights.first().weight_kg - weights.last().weight_kg).coerceAtLeast(0.0)
+                                            weights.isNotEmpty() -> (weights.first().weight_kg - 1.5).coerceAtLeast(0.0)
+                                            else -> 0.0
+                                        }
+                                        val fcr = if (gainKg > 0.0 && feedForPig > 0.0) feedForPig / gainKg else 0.0
 
                                         Row(
                                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -387,10 +427,16 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
                                             }
                                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 Surface(shape = RoundedCornerShape(6.dp), color = Color(0xFF1B5E20)) {
-                                                    Text("${String.format("%.2f", adg)} kg/d", color = Color(0xFF4CAF50), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
+                                                    Text(
+                                                        if (adg > 0.0) "${String.format("%.2f", adg)} kg/d" else "-- kg/d",
+                                                        color = Color(0xFF4CAF50), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                                    )
                                                 }
                                                 Surface(shape = RoundedCornerShape(6.dp), color = Color(0xFF0D47A1)) {
-                                                    Text("FCR ${String.format("%.2f", fcr)}", color = Color(0xFF42A5F5), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
+                                                    Text(
+                                                        if (fcr > 0.0) "FCR ${String.format("%.2f", fcr)}" else "FCR --",
+                                                        color = Color(0xFF42A5F5), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                                    )
                                                 }
                                             }
                                         }

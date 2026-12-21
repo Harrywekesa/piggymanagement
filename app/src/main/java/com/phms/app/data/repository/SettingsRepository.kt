@@ -22,7 +22,8 @@ data class FarmSettings(
     val autoFeedingEnabled: Boolean = true,
     val isOnboarded: Boolean = false,
     val showTourOnFirstOpen: Boolean = true,
-    val isDarkTheme: Boolean = true  // default dark; user can switch to light
+    val isDarkTheme: Boolean = true,  // default dark; user can switch to light
+    val lastAutoFeedDateMs: Long = 0L
 )
 
 class SettingsRepository(context: Context) {
@@ -49,7 +50,8 @@ class SettingsRepository(context: Context) {
         autoFeedingEnabled = prefs.getBoolean("auto_feeding_enabled", true),
         isOnboarded = prefs.getBoolean("is_onboarded", false),
         showTourOnFirstOpen = prefs.getBoolean("show_tour_on_first_open", true),
-        isDarkTheme = prefs.getBoolean("is_dark_theme", true)
+        isDarkTheme = prefs.getBoolean("is_dark_theme", true),
+        lastAutoFeedDateMs = prefs.getLong("last_auto_feed_date_ms", 0L)
     )
 
     fun save(s: FarmSettings) {
@@ -71,6 +73,7 @@ class SettingsRepository(context: Context) {
             putBoolean("is_onboarded", s.isOnboarded)
             putBoolean("show_tour_on_first_open", s.showTourOnFirstOpen)
             putBoolean("is_dark_theme", s.isDarkTheme)
+            putLong("last_auto_feed_date_ms", s.lastAutoFeedDateMs)
         }.apply()
         _settings.value = s
     }

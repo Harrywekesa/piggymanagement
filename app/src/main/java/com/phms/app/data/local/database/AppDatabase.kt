@@ -52,6 +52,14 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
     }
 }
 
+/** v9 → v10: Added cost_per_kg and deducted_kg snapshot columns on feeding_logs */
+val MIGRATION_9_10 = object : Migration(9, 10) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE feeding_logs ADD COLUMN cost_per_kg REAL NOT NULL DEFAULT 0.0")
+        db.execSQL("ALTER TABLE feeding_logs ADD COLUMN deducted_kg REAL")
+    }
+}
+
 @Database(
     entities = [
         PigEntity::class,
@@ -80,7 +88,7 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
         GiltHeatRecordEntity::class,
         MixedBatchEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -109,7 +117,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "phms_database"
                 )
-                .addMigrations(MIGRATION_7_8, MIGRATION_8_9)
+                .addMigrations(MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
                 .build()
                 INSTANCE = instance
                 instance

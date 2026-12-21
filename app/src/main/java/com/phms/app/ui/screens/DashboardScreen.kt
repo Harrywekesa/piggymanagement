@@ -46,8 +46,10 @@ fun DashboardScreen(viewModel: MainViewModel, navController: NavController) {
     val healthEvents by viewModel.allHealthEvents.collectAsState()
     val alerts by viewModel.activeAlerts.collectAsState()
     val pnl by viewModel.pnlSummary.collectAsState()
+    val pnlWindowDays by viewModel.pnlWindowDays.collectAsState()
     val updateInfo by viewModel.appUpdateInfo.collectAsState()
     val feedIngredients by viewModel.feedIngredients.collectAsState()
+    val availableMixedBatches by viewModel.availableMixedBatches.collectAsState()
     val activePregnancies by viewModel.activePregnancies.collectAsState()
     val todayFeedingStatus by viewModel.todayFeedingStatus.collectAsState()
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -100,13 +102,17 @@ fun DashboardScreen(viewModel: MainViewModel, navController: NavController) {
                 hour < 17 -> "Good afternoon ☀️"
                 else -> "Good evening 🌙"
             }
-            val lowStockCount = feedIngredients.count { it.stock_kg <= it.reorder_level }
+            val lowStockCount = remember(feedIngredients, availableMixedBatches) {
+                if (availableMixedBatches.any { it.remaining_kg > 0.01 }) 0
+                else feedIngredients.count { it.stock_kg <= it.reorder_level }
+            }
             val criticalAlertCount = alerts.count { it.priority == "Critical" }
+            val todayMidnight = com.phms.app.domain.engine.AutoFeedingEngine.dayStartMs(System.currentTimeMillis())
             val soonestFarrow = activePregnancies
                 .minByOrNull { it.expected_farrowing_date }
                 ?.let { preg ->
-                    val days = ((preg.expected_farrowing_date - System.currentTimeMillis()) / (1000 * 60 * 60 * 24)).coerceAtLeast(0L)
-                    days
+                    val expectedMidnight = com.phms.app.domain.engine.AutoFeedingEngine.dayStartMs(preg.expected_farrowing_date)
+                    ((expectedMidnight - todayMidnight) / (1000L * 60 * 60 * 24)).coerceAtLeast(0L)
                 }
             val fedToday = todayFeedingStatus?.isLoggedToday == true
             val monthStart = System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000L
@@ -284,15 +290,24 @@ fun DashboardScreen(viewModel: MainViewModel, navController: NavController) {
             val withdrawalCount = healthEvents.count { it.withdrawal_days > 0 && nowTime < (it.date + it.withdrawal_days * 86400000L) }
             val hasPiglets = pigs.any { p -> stages.find { it.id == p.current_stage_id }?.name?.contains("Piglet", ignoreCase = true) == true || p.current_stage_id == 1L }
             val fedToday = todayFeedingStatus?.isLoggedToday == true
-            val lowStockCount = feedIngredients.count { it.stock_kg <= it.reorder_level }
+            val lowStockCount = remember(feedIngredients, availableMixedBatches) {
+                if (availableMixedBatches.any { it.remaining_kg > 0.01 }) 0
+                else feedIngredients.count { it.stock_kg <= it.reorder_level }
+            }
+            val todayMidnight = com.phms.app.domain.engine.AutoFeedingEngine.dayStartMs(System.currentTimeMillis())
             val soonestFarrow = activePregnancies
                 .minByOrNull { it.expected_farrowing_date }
                 ?.let { preg ->
-                    val days = ((preg.expected_farrowing_date - System.currentTimeMillis()) / (1000 * 60 * 60 * 24)).coerceAtLeast(0L)
-                    days
+                    val expectedMidnight = com.phms.app.domain.engine.AutoFeedingEngine.dayStartMs(preg.expected_farrowing_date)
+                    ((expectedMidnight - todayMidnight) / (1000L * 60 * 60 * 24)).coerceAtLeast(0L)
                 }
 
-            val chores = remember(fedToday, lowStockCount, soonestFarrow, withdrawalCount, hasPiglets) {
+            val vaccReport = remember(pigs, activePregnancies, healthEvents) {
+                com.phms.app.domain.engine.VaccinationEngine.evaluateHerd(pigs, activePregnancies, healthEvents)
+            }
+            val vaccDueCount = vaccReport.overdueDoseCount + vaccReport.dueNowDoseCount
+
+            val chores = remember(fedToday, lowStockCount, soonestFarrow, withdrawalCount, hasPiglets, vaccDueCount, vaccReport.overdueDoseCount) {
                 val list = mutableListOf<FarmChoreItem>()
                 if (!fedToday) {
                     list.add(FarmChoreItem("feed_daily", "Feed Herd Daily Ration", "Morning feeding not logged yet", "Nutrition", isUrgent = true, route = "feed"))
@@ -302,6 +317,14 @@ fun DashboardScreen(viewModel: MainViewModel, navController: NavController) {
                 }
                 if (soonestFarrow != null && soonestFarrow <= 7) {
                     list.add(FarmChoreItem("prep_farrow", "Prepare Farrowing Pen", "Sow farrowing expected in $soonestFarrow days", "Breeding", isUrgent = soonestFarrow <= 3, route = "breeding"))
+                }
+                if (vaccDueCount > 0) {
+                    val subtitle = if (vaccReport.overdueDoseCount > 0) {
+                        "${vaccReport.overdueDoseCount} overdue, ${vaccReport.dueNowDoseCount} due now"
+                    } else {
+                        "${vaccReport.dueNowDoseCount} dose(s) due now"
+                    }
+                    list.add(FarmChoreItem("vacc_due", "Review Vaccinations", subtitle, "Health", isUrgent = vaccReport.overdueDoseCount > 0, route = "health?tab=1"))
                 }
                 if (withdrawalCount > 0) {
                     list.add(FarmChoreItem("check_withdrawal", "Withdrawal Safety Watch", "$withdrawalCount pig(s) under slaughter withdrawal", "Health", isUrgent = false, route = "health"))
@@ -538,7 +561,7 @@ fun DashboardScreen(viewModel: MainViewModel, navController: NavController) {
                         )
 
                         HeroSubMetricCard(
-                            label = "30-Day Net",
+                            label = if (pnlWindowDays == null) "All-Time Net" else "${pnlWindowDays}d Net",
                             value = "KSh ${(pnl?.netProfit ?: 0.0).toInt()}",
                             subtitle = if ((pnl?.netProfit ?: 0.0) >= 0) "Profitable" else "Deficit",
                             icon = Icons.AutoMirrored.Filled.TrendingUp,
@@ -572,7 +595,32 @@ fun DashboardScreen(viewModel: MainViewModel, navController: NavController) {
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.TrendingUp, contentDescription = null, tint = Color(0xFF81C784), modifier = Modifier.size(18.dp))
                             }
-                            Text("30-Day Financial P&L", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp)
+                            Column {
+                                Text(
+                                    if (pnlWindowDays == null) "All-Time Financial P&L" else "${pnlWindowDays}-Day Financial P&L",
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontSize = 14.sp
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 2.dp)) {
+                                    listOf(null to "All Time", 30 to "30D").forEach { (days, label) ->
+                                        val selected = pnlWindowDays == days
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = if (selected) Color(0xFF1B5E20) else MaterialTheme.colorScheme.surfaceVariant,
+                                            modifier = Modifier.clickable { viewModel.setDashboardPnLWindow(days) }
+                                        ) {
+                                            Text(
+                                                label,
+                                                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -590,13 +638,32 @@ fun DashboardScreen(viewModel: MainViewModel, navController: NavController) {
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Column {
-                            Text("Revenue: KSh ${pnl?.totalRevenue?.toInt() ?: 0}", color = Color(0xFF81C784), fontSize = 11.sp)
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Revenue: KSh ${pnl?.totalRevenue?.toInt() ?: 0}", color = Color(0xFF81C784), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Pig Purchases: KSh ${pnl?.pigPurchasesCost?.toInt() ?: 0}", color = Color(0xFFE57373), fontSize = 11.sp)
                             Text("Feed: KSh ${pnl?.feedCost?.toInt() ?: 0}", color = Color(0xFFE57373), fontSize = 11.sp)
                         }
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text("Health: KSh ${pnl?.healthCost?.toInt() ?: 0}", color = Color(0xFFE57373), fontSize = 11.sp)
-                            Text("Overheads: KSh ${pnl?.otherExpensesCost?.toInt() ?: 0}", color = Color(0xFFE57373), fontSize = 11.sp)
+                        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Health & Meds: KSh ${pnl?.healthCost?.toInt() ?: 0}", color = Color(0xFFE57373), fontSize = 11.sp)
+                            Text("Overheads: KSh ${pnl?.overheadsCost?.toInt() ?: 0}", color = Color(0xFFE57373), fontSize = 11.sp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.clickable { navController.navigate("expenses") }
+                            ) {
+                                Text(
+                                    "Manage Expenses",
+                                    color = Color(0xFF4CAF50),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Icon(
+                                    Icons.Default.ChevronRight,
+                                    contentDescription = null,
+                                    tint = Color(0xFF4CAF50),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
                     }
                 }

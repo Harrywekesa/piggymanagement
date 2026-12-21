@@ -149,7 +149,9 @@ data class FeedingLogEntity(
     val target_scope: String = "Full Herd",   // "Full Herd", "Category", "Pen", "Single Pig"
     val category: String? = null,              // "Piglets", "Weaners", "Growers", "Finishers", "Sows", "Gilts", "Boars"
     val mixed_batch_id: Long? = null,          // If fed from a mixed batch, links to MixedBatchEntity.id
-    val notes: String? = null
+    val notes: String? = null,
+    val cost_per_kg: Double = 0.0,             // Unit cost snapshot at time of feeding
+    val deducted_kg: Double? = null            // Exact kg deducted from stock (null = legacy v9 record)
 )
 
 @Entity(tableName = "feed_purchases")

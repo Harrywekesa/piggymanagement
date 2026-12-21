@@ -8,7 +8,10 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import com.phms.app.domain.calculator.FeedCalculator
 import com.phms.app.domain.engine.SwineFeedingKey
+import com.phms.app.domain.engine.VaccinationEngine
+import com.phms.app.domain.engine.VaccineStatus
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -52,9 +55,15 @@ fun PigDetailScreen(pigId: Long, viewModel: MainViewModel, navController: NavCon
     val stages by viewModel.stages.collectAsState()
     val pens by viewModel.pens.collectAsState()
     val allPigs by viewModel.activePigs.collectAsState()
+    val allHealthEvents by viewModel.allHealthEvents.collectAsState()
+    val activePregnancies by viewModel.activePregnancies.collectAsState()
+    val feedingLogs by viewModel.feedingLogs.collectAsState()
+    val mixedBatches by viewModel.mixedBatches.collectAsState()
+    val feedIngredients by viewModel.feedIngredients.collectAsState()
     val isWithdrawalActive by viewModel.isWithdrawalActive.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
     var showFullScreenPhoto by remember { mutableStateOf(false) }
+    var quickVaccinePrefill by remember { mutableStateOf<HealthEventPrefill?>(null) }
     val tabs = listOf("Overview", "Health", "Stage History", "Weights")
 
     if (pig == null) {
@@ -73,23 +82,40 @@ fun PigDetailScreen(pigId: Long, viewModel: MainViewModel, navController: NavCon
         else -> "${String.format("%.1f", ageWeeks / 4.33)}mo old"
     }
     val latestWeight = weights.firstOrNull()?.weight_kg
-    val pigAdg = remember(weights, ageWeeks) {
+    val exactAgeDays = (ageMs / 86_400_000.0).coerceAtLeast(1.0)
+    val pigAdg = remember(weights, exactAgeDays) {
         if (weights.size >= 2) {
             val latest = weights.first().weight_kg
             val earliest = weights.last().weight_kg
-            val days = maxOf(1L, TimeUnit.MILLISECONDS.toDays(weights.first().date - weights.last().date))
+            val days = ((weights.first().date - weights.last().date) / 86_400_000.0).coerceAtLeast(1.0)
             (latest - earliest).coerceAtLeast(0.0) / days
         } else if (weights.isNotEmpty()) {
-            val days = maxOf(1L, ageWeeks * 7)
-            (weights.first().weight_kg - 1.5).coerceAtLeast(0.0) / days
-        } else 0.45
+            (weights.first().weight_kg - 1.5).coerceAtLeast(0.0) / exactAgeDays
+        } else 0.0
     }
-    val pigFcr = remember(pigAdg, latestWeight) {
-        if (pigAdg > 0) (pigAdg * 2.7) / pigAdg else 2.8
+    val pigFcr = remember(weights, feedingLogs, stages, p.id, p.pen_id, p.current_stage_id, p.birth_date) {
+        val gainKg = when {
+            weights.size >= 2 -> (weights.first().weight_kg - weights.last().weight_kg).coerceAtLeast(0.0)
+            weights.isNotEmpty() -> (weights.first().weight_kg - 1.5).coerceAtLeast(0.0)
+            else -> 0.0
+        }
+        val feedConsumedKg = feedingLogs.sumOf { log ->
+            FeedCalculator.attributeFeedKgToPig(p, log, stages, lifetimeStages = true)
+        }
+        if (gainKg > 0.0 && feedConsumedKg > 0.0) feedConsumedKg / gainKg else 0.0
     }
     val currentStage = stages.find { it.id == p.current_stage_id }
     val currentPen = pens.find { it.id == p.pen_id }
-    val dateFormat = SimpleDateFormat("d MMM yyyy", Locale.getDefault())
+    val dateFormat = remember { SimpleDateFormat("d MMM yyyy", Locale.getDefault()) }
+    val pigPreg = remember(activePregnancies, p.id) {
+        activePregnancies.filter { it.sow_id == p.id && it.status == "Active" }.minByOrNull { it.expected_farrowing_date }
+    }
+    val herdLegacyEvents = remember(allHealthEvents) {
+        allHealthEvents.filter { it.pig_id == null && it.target_scope == "Herd" }
+    }
+    val pigVaccineEvals = remember(p, pigPreg, healthEvents, herdLegacyEvents) {
+        VaccinationEngine.evaluatePig(p, pigPreg, healthEvents + herdLegacyEvents)
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -194,8 +220,8 @@ fun PigDetailScreen(pigId: Long, viewModel: MainViewModel, navController: NavCon
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     StatCard("Weight", if (latestWeight != null) "${latestWeight}kg" else "–", Icons.Default.Scale, Modifier.weight(1f))
-                    StatCard("Indiv. ADG", "${String.format("%.2f", pigAdg)}kg/d", Icons.Default.Speed, Modifier.weight(1f))
-                    StatCard("Indiv. FCR", String.format("%.2f", pigFcr), Icons.Default.Grass, Modifier.weight(1f))
+                    StatCard("Indiv. ADG", if (pigAdg > 0.0) "${String.format("%.2f", pigAdg)}kg/d" else "–", Icons.Default.Speed, Modifier.weight(1f))
+                    StatCard("Indiv. FCR", if (pigFcr > 0.0) String.format("%.2f", pigFcr) else "–", Icons.Default.Grass, Modifier.weight(1f))
                     StatCard("Pen", currentPen?.name ?: "–", Icons.Default.Home, Modifier.weight(1f))
                 }
             }
@@ -284,6 +310,85 @@ fun PigDetailScreen(pigId: Long, viewModel: MainViewModel, navController: NavCon
                             }
                         }
                     }
+
+                    if (pigVaccineEvals.isNotEmpty()) {
+                        item {
+                            val doneCount = pigVaccineEvals.count { it.status == VaccineStatus.COMPLETED }
+                            Card(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, Color(0xFF2E7D32))
+                            ) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Icon(Icons.Default.Vaccines, null, tint = Color(0xFF4CAF50), modifier = Modifier.size(18.dp))
+                                            Text("Recommended Vaccines", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        }
+                                        Text(
+                                            "$doneCount/${pigVaccineEvals.size} up to date",
+                                            color = Color(0xFF4CAF50),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    pigVaccineEvals.forEach { ev ->
+                                        val sColor = vaccineStatusColor(ev.status)
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = sColor.copy(alpha = 0.08f),
+                                            border = BorderStroke(1.dp, sColor.copy(alpha = 0.4f)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(ev.protocol.shortName, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                                    Text(ev.statusDetail, color = sColor, fontSize = 10.5.sp)
+                                                    ev.lastEvent?.let { le ->
+                                                        Text("Last: ${dateFormat.format(Date(le.date))}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 10.sp)
+                                                    }
+                                                }
+                                                if (ev.status != VaccineStatus.COMPLETED) {
+                                                    TextButton(
+                                                        onClick = {
+                                                            quickVaccinePrefill = HealthEventPrefill(
+                                                                targetScope = "Single Pig",
+                                                                targetPigId = p.id,
+                                                                targetPigIds = listOf(p.id),
+                                                                eventType = ev.protocol.eventType,
+                                                                diseaseName = ev.protocol.diseaseName,
+                                                                product = ev.protocol.name,
+                                                                dosage = ev.protocol.standardDosage,
+                                                                route = ev.protocol.route,
+                                                                withdrawalDays = ev.protocol.defaultWithdrawalDays,
+                                                                repeatIntervalDays = ev.protocol.repeatIntervalDays,
+                                                                notes = ev.protocol.timingDescription
+                                                            )
+                                                        },
+                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                                                    ) {
+                                                        Text("Log", color = Color(0xFF4CAF50), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                                    }
+                                                } else {
+                                                    Icon(Icons.Default.CheckCircle, null, tint = Color(0xFF4CAF50), modifier = Modifier.size(18.dp))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (healthEvents.isEmpty()) {
                         item { EmptyTab("No health events recorded") }
                     } else {
@@ -394,12 +499,15 @@ fun PigDetailScreen(pigId: Long, viewModel: MainViewModel, navController: NavCon
                                     }
 
                                     val targetWeight = 90.0
-                                    val curWeight = latestWeight ?: 85.0
+                                    val curWeight = latestWeight ?: 0.0
                                     val remKg = (targetWeight - curWeight).coerceAtLeast(0.0)
-                                    val daysToMarket = if (pigAdg > 0.05) (remKg / pigAdg).toInt() else 0
+                                    val effectiveAdg = if (pigAdg > 0.05) pigAdg else 0.50
+                                    val daysToMarket = (remKg / effectiveAdg).toInt()
                                     val estMarketDate = System.currentTimeMillis() + daysToMarket * 86400000L
-                                    val estFeedRemainingKg = remKg * pigFcr
-                                    val estFinishingCost = estFeedRemainingKg * 60.0
+                                    val projFcr = if (pigFcr > 0.0) pigFcr else 2.8
+                                    val estFeedRemainingKg = remKg * projFcr
+                                    val feedUnitCost = availableUnitCostEstimate(mixedBatches, feedIngredients)
+                                    val estFinishingCost = estFeedRemainingKg * feedUnitCost
 
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
@@ -424,7 +532,7 @@ fun PigDetailScreen(pigId: Long, viewModel: MainViewModel, navController: NavCon
                                                     Text("~${daysToMarket} days (${dateFormat.format(java.util.Date(estMarketDate))})", color = Color(0xFFFFB74D), fontWeight = FontWeight.Bold, fontSize = 11.sp)
                                                 }
                                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                                    Text("Est. Feed Needed (FCR ${String.format(java.util.Locale.US, "%.2f", pigFcr)}):", color = Color(0xFF8B949E), fontSize = 11.sp)
+                                                    Text("Est. Feed Needed (FCR ${String.format(java.util.Locale.US, "%.2f", projFcr)}${if (pigFcr <= 0.0) " est." else ""}):", color = Color(0xFF8B949E), fontSize = 11.sp)
                                                     Text("${String.format(java.util.Locale.US, "%.1f", estFeedRemainingKg)} kg (~KSh ${estFinishingCost.toInt()})", color = Color(0xFF81C784), fontWeight = FontWeight.Bold, fontSize = 11.sp)
                                                 }
                                             }
@@ -530,6 +638,38 @@ fun PigDetailScreen(pigId: Long, viewModel: MainViewModel, navController: NavCon
                 }
             }
         }
+    }
+
+    quickVaccinePrefill?.let { prefill ->
+        val context = LocalContext.current
+        LogHealthEventDialog(
+            activePigs = allPigs,
+            prefill = prefill,
+            title = "Log Vaccine — Pig #${p.tag_number}",
+            onDismiss = { quickVaccinePrefill = null },
+            onSubmit = { submission ->
+                viewModel.logGroupHealthEvent(
+                    targetScope = submission.targetScope,
+                    targetPigId = submission.effectivePigId,
+                    targetCategory = submission.targetCategory,
+                    type = submission.eventType,
+                    product = submission.product,
+                    dosage = submission.dosage,
+                    cost = submission.cost,
+                    vetName = submission.vetName,
+                    notes = submission.notes,
+                    withdrawalDays = submission.withdrawalDays,
+                    diseaseName = submission.diseaseName,
+                    ageWeeks = submission.ageWeeks ?: ageWeeks.toInt().coerceAtLeast(1),
+                    weightKg = submission.weightKg,
+                    repeatIntervalDays = submission.repeatIntervalDays,
+                    route = submission.route,
+                    targetPigIds = submission.targetPigIds
+                )
+                quickVaccinePrefill = null
+                Toast.makeText(context, "Vaccination logged for Pig #${p.tag_number}", Toast.LENGTH_SHORT).show()
+            }
+        )
     }
 }
 
@@ -763,19 +903,45 @@ fun InfoRow(label: String, value: String) {
 }
 
 @Composable
-fun HealthEventRow(event: HealthEventEntity, dateFormat: SimpleDateFormat) {
+fun HealthEventRow(
+    event: HealthEventEntity,
+    dateFormat: SimpleDateFormat,
+    modifier: Modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 4.dp),
+    pigTagLabel: String? = null
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val hasExpandableNotes = !event.notes.isNullOrBlank() || event.vet_name.isNotBlank() || !event.disease_name.isNullOrBlank()
+    val summaryProduct = buildString {
+        append(event.product)
+        if (event.dosage.isNotBlank()) append(" (${event.dosage})")
+    }
+    val metaLine = buildList {
+        if (event.age_weeks != null) add("${event.age_weeks}w")
+        if (event.weight_kg != null) add("${event.weight_kg} kg")
+        val d = event.disease_name?.trim()
+        if (!d.isNullOrBlank()) add(d)
+    }.joinToString(" • ")
+
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(10.dp),
+        modifier = modifier.then(
+            if (hasExpandableNotes) Modifier.clickable { expanded = !expanded } else Modifier
+        ),
+        shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
-        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(36.dp)
                     .clip(CircleShape)
                     .background(Color(0xFF1B5E20)),
                 contentAlignment = Alignment.Center
@@ -786,57 +952,133 @@ fun HealthEventRow(event: HealthEventEntity, dateFormat: SimpleDateFormat) {
                         "Deworming" -> Icons.Default.Science
                         else -> Icons.Default.MedicalServices
                     },
-                    null, tint = Color(0xFF4CAF50), modifier = Modifier.size(20.dp)
+                    contentDescription = null,
+                    tint = Color(0xFF4CAF50),
+                    modifier = Modifier.size(18.dp)
                 )
             }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(event.type, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    if (!event.disease_name.isNullOrEmpty()) {
-                        Surface(shape = RoundedCornerShape(4.dp), color = Color(0xFF3E2723)) {
-                            Text(event.disease_name!!, color = Color(0xFFFF8A65), fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
+
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                // Row 1: Type + Pig tag | Date
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            event.type,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.5.sp,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        )
+                        if (!pigTagLabel.isNullOrBlank()) {
+                            Surface(shape = RoundedCornerShape(4.dp), color = Color(0xFF1A2B3E)) {
+                                Text(
+                                    pigTagLabel,
+                                    color = Color(0xFF90CAF9),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        dateFormat.format(Date(event.date)),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 10.5.sp
+                    )
+                }
+
+                // Row 2: Product (dosage) | Cost
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        summaryProduct,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp,
+                        maxLines = if (expanded) 3 else 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (event.cost > 0) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "KSh ${event.cost.toInt()}",
+                            color = Color(0xFF81C784),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                // Row 3: Compact metadata | Status pills (WD / Repeat)
+                if (metaLine.isNotBlank() || event.withdrawal_days > 0 || event.repeat_interval_days > 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            metaLine,
+                            color = Color(0xFF8B949E),
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (event.withdrawal_days > 0 || event.repeat_interval_days > 0) {
+                            Spacer(Modifier.width(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (event.withdrawal_days > 0) {
+                                    Surface(shape = RoundedCornerShape(4.dp), color = Color(0xFF7B1F1F)) {
+                                        Text(
+                                            "${event.withdrawal_days}d WD",
+                                            color = Color(0xFFFF5252),
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                                if (event.repeat_interval_days > 0) {
+                                    Surface(shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                                        Text(
+                                            "\uD83D\uDD01 ${event.repeat_interval_days}d",
+                                            color = Color(0xFF4CAF50),
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                Text(event.product, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
-                val extraDetails = buildList {
-                    if (event.age_weeks != null) add("Age: ${event.age_weeks}w")
-                    if (event.weight_kg != null) add("Weight: ${event.weight_kg}kg")
-                    if (event.cost > 0) add("Cost: KSh ${event.cost.toInt()}")
-                }.joinToString(" • ")
-                if (extraDetails.isNotBlank()) {
-                    Text(extraDetails, color = Color(0xFF4CAF50), fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                }
-                Text(dateFormat.format(Date(event.date)), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
-            }
-            if (event.withdrawal_days > 0) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = Color(0xFF7B1F1F)
-                ) {
-                    Text(
-                        "${event.withdrawal_days}d WD",
-                        color = Color(0xFFFF5252),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                    )
-                }
-            }
-            if (event.repeat_interval_days > 0) {
-                Spacer(Modifier.width(4.dp))
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer
-                ) {
-                    Text(
-                        "\uD83D\uDD01 ${event.repeat_interval_days}d",
-                        color = Color(0xFF4CAF50),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                    )
+
+                if (expanded) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(top = 4.dp))
+                    val routeVet = listOfNotNull(
+                        event.route.takeIf { it.isNotBlank() }?.let { "Route: $it" },
+                        event.vet_name.takeIf { it.isNotBlank() }?.let { "By: $it" }
+                    ).joinToString(" • ")
+                    if (routeVet.isNotBlank()) {
+                        Text(routeVet, color = Color(0xFF90CAF9), fontSize = 11.sp)
+                    }
+                    if (!event.notes.isNullOrBlank()) {
+                        Text("Notes: ${event.notes}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+                    }
                 }
             }
         }
@@ -1023,194 +1265,58 @@ fun ActionButtonsRow(
     }
 
     if (showLogHealthDialog) {
-        // Full Health & Vet dialog — same as HealthScreen, pre-seeded for this pig
-        var targetScope by remember { mutableStateOf("Single Pig") }
-        var selectedHealthPigId by remember { mutableStateOf<Long?>(pig.id) }
-        var targetCategory by remember { mutableStateOf("Piglets") }
-        var eventType by remember { mutableStateOf("Vaccination") }
-        var product by remember { mutableStateOf("") }
-        var dosage by remember { mutableStateOf("") }
-        var withdrawalDaysStr by remember { mutableStateOf("0") }
-        var costStr by remember { mutableStateOf("") }
-        var vetName by remember { mutableStateOf("") }
-        var notes by remember { mutableStateOf("") }
-        var diseaseName by remember { mutableStateOf("Routine Check / Treatment") }
-        var isCustomDisease by remember { mutableStateOf(false) }
-        var customDiseaseText by remember { mutableStateOf("") }
         val pigAgeWeeks = remember(pig.birth_date) {
-            maxOf(1L, TimeUnit.MILLISECONDS.toHours(System.currentTimeMillis() - pig.birth_date) / (24 * 7))
+            maxOf(1L, TimeUnit.MILLISECONDS.toHours(System.currentTimeMillis() - pig.birth_date) / (24 * 7)).toInt()
         }
-        var ageWeeksStr by remember { mutableStateOf(pigAgeWeeks.toString()) }
-        var weightKgStr by remember { mutableStateOf("") }
-        var selectedBoarId by remember { mutableStateOf<Long?>(null) }
-        val boars = allPigs.filter { it.sex.equals("M", true) }
-
-        AlertDialog(
-            onDismissRequest = { showLogHealthDialog = false },
-            containerColor = MaterialTheme.colorScheme.surface,
-            title = { Text("Log Health / Vet Event — Pig #${pig.tag_number}", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 15.sp) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-
-                    // Target Scope
-                    StringDropdownSelector(
-                        label = "Target Scope *",
-                        options = listOf("Single Pig", "Category", "Herd"),
-                        selectedOption = targetScope,
-                        onSelect = { targetScope = it }
+        LogHealthEventDialog(
+            activePigs = allPigs,
+            prefill = HealthEventPrefill(
+                targetScope = "Single Pig",
+                targetPigId = pig.id,
+                eventType = "Vaccination"
+            ),
+            title = "Log Health / Vet Event — Pig #${pig.tag_number}",
+            onDismiss = { showLogHealthDialog = false },
+            onSubmit = { submission ->
+                if (submission.eventType == "Gilt/Sow Serviced" && submission.effectivePigId != null) {
+                    viewModel.logGiltServiceFromHealth(
+                        sowId = submission.effectivePigId,
+                        boarId = submission.boarId,
+                        notes = submission.notes
                     )
-
-                    val eligiblePigs = remember(eventType, allPigs) {
-                        if (eventType == "Gilt/Sow Serviced") allPigs.filter { it.sex.equals("F", true) } else allPigs
-                    }
-
-                    if (targetScope == "Single Pig" && eligiblePigs.isNotEmpty()) {
-                        Text(if (eventType == "Gilt/Sow Serviced") "Select Female Sow/Gilt *" else "Select Animal *", color = Color(0xFF8B949E), fontSize = 12.sp)
-                        DropdownSelector(
-                            label = "Select Pig",
-                            options = eligiblePigs.map { it.id to "Tag #${it.tag_number} (${it.breed} • ${if (it.sex.equals("F", true)) "Sow/Gilt" else "Boar"})" },
-                            selectedId = if (eligiblePigs.any { it.id == selectedHealthPigId }) selectedHealthPigId!! else eligiblePigs.first().id,
-                            onSelect = { selectedHealthPigId = it }
-                        )
-                    } else if (targetScope == "Single Pig" && eventType == "Gilt/Sow Serviced" && eligiblePigs.isEmpty()) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFFF9800), modifier = Modifier.size(16.dp))
-                            Text("No female pigs (Sows / Gilts) in active herd to service.", color = Color(0xFFFF9800), fontSize = 12.sp)
-                        }
-                    }
-
-                    if (targetScope == "Category") {
-                        StringDropdownSelector(
-                            label = "Select Pig Category *",
-                            options = listOf("Piglets", "Weaners", "Growers", "Finishers", "Sows", "Gilts", "Boars"),
-                            selectedOption = targetCategory,
-                            onSelect = { targetCategory = it }
-                        )
-                    }
-
-                    // Event Type
-                    StringDropdownSelector(
-                        label = "Event Type / Purpose *",
-                        options = listOf("Treatment", "Vaccination", "Deworming", "Checkup", "Vitamin", "Gilt/Sow Serviced", "Mortality / Death"),
-                        selectedOption = eventType,
-                        onSelect = { preset ->
-                            eventType = preset
-                            if (preset == "Gilt/Sow Serviced") {
-                                product = "Breeding / Insemination"
-                                diseaseName = "Reproduction / Servicing"
-                            } else if (preset == "Mortality / Death") {
-                                product = "Death / Culling Record"
-                                diseaseName = "African Swine Fever"
-                            }
-                        }
+                } else if (submission.eventType == "Mortality / Death" && submission.effectivePigId != null) {
+                    viewModel.logMortalityEvent(
+                        pigId = submission.effectivePigId,
+                        diseaseName = submission.diseaseName,
+                        ageWeeks = submission.ageWeeks ?: pigAgeWeeks,
+                        weightKg = submission.weightKg,
+                        notes = submission.notes,
+                        cost = submission.cost
                     )
-
-                    // Disease / Condition
-                    StringDropdownSelector(
-                        label = "Disease / Condition / Diagnosis *",
-                        options = listOf(
-                            "Routine Check / Treatment",
-                            "Diarrhea / Scours",
-                            "Pneumonia / Respiratory",
-                            "African Swine Fever",
-                            "Mange / Skin Parasites",
-                            "MMA / Mastitis",
-                            "Foot Rot / Lameness",
-                            "Reproduction / Servicing",
-                            "Other / Custom"
-                        ),
-                        selectedOption = if (isCustomDisease) "Other / Custom" else diseaseName,
-                        onSelect = { selected ->
-                            if (selected == "Other / Custom") {
-                                isCustomDisease = true
-                            } else {
-                                isCustomDisease = false
-                                diseaseName = selected
-                            }
-                        }
+                } else {
+                    viewModel.logGroupHealthEvent(
+                        targetScope = submission.targetScope,
+                        targetPigId = submission.effectivePigId,
+                        targetCategory = submission.targetCategory,
+                        type = submission.eventType,
+                        product = submission.product,
+                        dosage = submission.dosage,
+                        cost = submission.cost,
+                        vetName = submission.vetName,
+                        notes = submission.notes,
+                        withdrawalDays = submission.withdrawalDays,
+                        diseaseName = submission.diseaseName,
+                        ageWeeks = submission.ageWeeks ?: pigAgeWeeks,
+                        weightKg = submission.weightKg,
+                        repeatIntervalDays = submission.repeatIntervalDays,
+                        route = submission.route,
+                        targetPigIds = submission.targetPigIds
                     )
-
-                    if (isCustomDisease) {
-                        FormField("Custom Disease Name", customDiseaseText, { customDiseaseText = it }, placeholder = "Type disease diagnosis...")
-                    }
-
-                    FormField("Product / Medication Description", product, { product = it }, placeholder = "e.g. Oxytetracycline 20%, Iron injection (Defaults to event type)")
-
-                    if (eventType == "Gilt/Sow Serviced" && boars.isNotEmpty()) {
-                        Text("Servicing Boar (Optional for AI)", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
-                        DropdownSelector(
-                            label = "Select Boar",
-                            options = listOf(-1L to "Artificial Insemination (AI)") + boars.map { it.id to "Boar Tag #${it.tag_number}" },
-                            selectedId = selectedBoarId ?: -1L,
-                            onSelect = { selectedBoarId = if (it == -1L) null else it }
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(Modifier.weight(1f)) { FormField("Age Affected (Weeks)", ageWeeksStr, { ageWeeksStr = it }, keyboardType = androidx.compose.ui.text.input.KeyboardType.Number) }
-                        Box(Modifier.weight(1f)) { FormField("Weight (kg)", weightKgStr, { weightKgStr = it }, keyboardType = androidx.compose.ui.text.input.KeyboardType.Number) }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(Modifier.weight(1f)) { FormField("Dosage", dosage, { dosage = it }, placeholder = "e.g. 2ml/pig") }
-                        Box(Modifier.weight(1f)) { FormField("Withdrawal (Days)", withdrawalDaysStr, { withdrawalDaysStr = it }, keyboardType = androidx.compose.ui.text.input.KeyboardType.Number) }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(Modifier.weight(1f)) { FormField("Total Cost (KSh)", costStr, { costStr = it }, keyboardType = androidx.compose.ui.text.input.KeyboardType.Number) }
-                        Box(Modifier.weight(1f)) { FormField("Vet / Operator", vetName, { vetName = it }, placeholder = "Dr. John / Self") }
-                    }
-
-                    FormField("Notes / Clinical Symptoms", notes, { notes = it }, placeholder = "Additional notes...")
                 }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val finalDisease = if (isCustomDisease) customDiseaseText.ifBlank { "Routine Check / Treatment" } else diseaseName
-                        val finalProduct = product.ifBlank { "$eventType - $finalDisease" }
-                        val effectivePigId = if (targetScope == "Single Pig") (selectedHealthPigId ?: pig.id) else null
-
-                        if (eventType == "Gilt/Sow Serviced" && effectivePigId != null) {
-                            viewModel.logGiltServiceFromHealth(
-                                sowId = effectivePigId,
-                                boarId = selectedBoarId,
-                                notes = notes
-                            )
-                        } else if (eventType == "Mortality / Death" && effectivePigId != null) {
-                            viewModel.logMortalityEvent(
-                                pigId = effectivePigId,
-                                diseaseName = finalDisease,
-                                ageWeeks = ageWeeksStr.toIntOrNull() ?: pigAgeWeeks.toInt(),
-                                weightKg = weightKgStr.toDoubleOrNull(),
-                                notes = notes,
-                                cost = costStr.toDoubleOrNull() ?: 0.0
-                            )
-                        } else {
-                            viewModel.logGroupHealthEvent(
-                                targetScope = targetScope,
-                                targetPigId = effectivePigId,
-                                targetCategory = if (targetScope == "Category") targetCategory else null,
-                                type = eventType,
-                                product = finalProduct,
-                                dosage = dosage.ifBlank { "Standard Dose" },
-                                cost = costStr.toDoubleOrNull() ?: 0.0,
-                                vetName = vetName.ifBlank { "Farm Operator" },
-                                notes = notes,
-                                withdrawalDays = withdrawalDaysStr.toIntOrNull() ?: 0,
-                                diseaseName = finalDisease,
-                                ageWeeks = ageWeeksStr.toIntOrNull() ?: pigAgeWeeks.toInt(),
-                                weightKg = weightKgStr.toDoubleOrNull()
-                            )
-                        }
-                        showLogHealthDialog = false
-                        onTabSelected(1) // Takes user directly to the Health tab where new event is displayed!
-                        Toast.makeText(context, "Health event recorded for Pig #${pig.tag_number}", Toast.LENGTH_SHORT).show()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50))
-                ) { Text("Save Event") }
-            },
-            dismissButton = { OutlinedButton(onClick = { showLogHealthDialog = false }) { Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant) } }
+                showLogHealthDialog = false
+                onTabSelected(1)
+                Toast.makeText(context, "Health event recorded for Pig #${pig.tag_number}", Toast.LENGTH_SHORT).show()
+            }
         )
     }
 

@@ -190,7 +190,7 @@ interface FeedDao {
     @Query("UPDATE feed_ingredients SET stock_kg = stock_kg + :addedKg WHERE id = :ingredientId")
     suspend fun addStock(ingredientId: Long, addedKg: Double)
 
-    @Query("UPDATE feed_ingredients SET stock_kg = MAX(0.0, stock_kg - :deductedKg) WHERE id = :ingredientId")
+    @Query("UPDATE feed_ingredients SET stock_kg = CASE WHEN stock_kg - :deductedKg <= 0.01 THEN 0.0 ELSE stock_kg - :deductedKg END WHERE id = :ingredientId")
     suspend fun deductStock(ingredientId: Long, deductedKg: Double)
 
     // Formulas
@@ -212,6 +212,9 @@ interface FeedDao {
 
     @Query("SELECT * FROM feeding_logs WHERE date >= :startDate ORDER BY date DESC")
     suspend fun getFeedingLogsSince(startDate: Long): List<FeedingLogEntity>
+
+    @Query("SELECT * FROM feeding_logs WHERE date >= :startOfDayMs AND date < :endOfDayMs ORDER BY date DESC")
+    suspend fun getFeedingLogsBetween(startOfDayMs: Long, endOfDayMs: Long): List<FeedingLogEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertFeedingLog(log: FeedingLogEntity): Long
@@ -268,7 +271,7 @@ interface MixedBatchDao {
     @Query("SELECT * FROM mixed_batches ORDER BY created_date DESC")
     fun getAllMixedBatches(): Flow<List<MixedBatchEntity>>
 
-    @Query("SELECT * FROM mixed_batches WHERE remaining_kg > 0 ORDER BY created_date DESC")
+    @Query("SELECT * FROM mixed_batches WHERE remaining_kg > 0.01 ORDER BY created_date DESC")
     fun getAvailableMixedBatches(): Flow<List<MixedBatchEntity>>
 
     @Query("SELECT * FROM mixed_batches ORDER BY created_date DESC")
@@ -283,7 +286,7 @@ interface MixedBatchDao {
     @Update
     suspend fun updateMixedBatch(batch: MixedBatchEntity)
 
-    @Query("UPDATE mixed_batches SET remaining_kg = MAX(0.0, remaining_kg - :usedKg) WHERE id = :batchId")
+    @Query("UPDATE mixed_batches SET remaining_kg = CASE WHEN remaining_kg - :usedKg <= 0.01 THEN 0.0 ELSE remaining_kg - :usedKg END WHERE id = :batchId")
     suspend fun deductFromBatch(batchId: Long, usedKg: Double)
 
     @Query("UPDATE mixed_batches SET remaining_kg = MIN(total_kg, remaining_kg + :addedKg) WHERE id = :batchId")
@@ -555,6 +558,15 @@ interface ExpenseDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAllExpenses(expenses: List<ExpenseEntity>)
+
+    @Update
+    suspend fun updateExpense(expense: ExpenseEntity)
+
+    @Query("DELETE FROM expenses WHERE id = :expenseId")
+    suspend fun deleteExpenseById(expenseId: Long)
+
+    @Query("DELETE FROM expenses WHERE LOWER(category) = 'feed'")
+    suspend fun deleteFeedExpenses()
 
     @Query("DELETE FROM expenses")
     suspend fun deleteAllExpenses()

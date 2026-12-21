@@ -1,8 +1,14 @@
 package com.phms.app
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -41,11 +47,34 @@ import java.util.*
 data class NavItem(val route: String, val label: String, val icon: ImageVector)
 
 class MainActivity : ComponentActivity() {
+    private var viewModelRef: MainViewModel? = null
+    private var pendingNavRoute = mutableStateOf<String?>(null)
+
+    private val requestNotifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModelRef?.checkCriticalNotifications(applicationContext)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         val app = application as PHMSApplication
-        val viewModel = MainViewModel(app.repository, app.settingsRepository)
+        val viewModel = MainViewModel(app.repository, app.settingsRepository, applicationContext)
+        viewModelRef = viewModel
+        pendingNavRoute.value = intent?.getStringExtra("nav_route")
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestNotifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                viewModel.checkCriticalNotifications(applicationContext)
+            }
+        } else {
+            viewModel.checkCriticalNotifications(applicationContext)
+        }
 
         // Auto-backup on every app open (silent, rolling 7 copies)
         lifecycleScope.launch(Dispatchers.IO) {
@@ -54,9 +83,22 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val farmSettings by viewModel.farmSettings.collectAsState()
+            val routeTarget by pendingNavRoute
             PHMSTheme(darkTheme = farmSettings.isDarkTheme) {
-                PHMSApp(viewModel)
+                PHMSApp(
+                    viewModel = viewModel,
+                    initialNotificationRoute = routeTarget,
+                    onConsumedNotificationRoute = { pendingNavRoute.value = null }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra("nav_route")?.let {
+            pendingNavRoute.value = it
         }
     }
 }
@@ -73,7 +115,7 @@ val MORE_SUB_ROUTES = setOf("health", "breeding", "market", "reports", "settings
 
 fun isMoreSubRoute(route: String?): Boolean {
     if (route == null) return false
-    return route in MORE_SUB_ROUTES || route.startsWith("help_center")
+    return route in MORE_SUB_ROUTES || route.startsWith("help_center") || route.startsWith("health")
 }
 
 val TOP_LEVEL_ROUTES = setOf(
@@ -83,7 +125,11 @@ val TOP_LEVEL_ROUTES = setOf(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PHMSApp(viewModel: MainViewModel) {
+fun PHMSApp(
+    viewModel: MainViewModel,
+    initialNotificationRoute: String? = null,
+    onConsumedNotificationRoute: () -> Unit = {}
+) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
@@ -96,11 +142,20 @@ fun PHMSApp(viewModel: MainViewModel) {
 
     val criticalAlertCount = remember(activeAlerts) { activeAlerts.count { it.priority == "Critical" } }
     val lowStockCount = remember(feedIngredients, availableMixedBatches) {
-        if (availableMixedBatches.any { it.remaining_kg > 0 }) {
+        if (availableMixedBatches.any { it.remaining_kg > 0.01 }) {
             // If farm has formulated mixed feed ready, 0-stock raw ingredients do not trigger low feed badge
             0
         } else {
             feedIngredients.count { it.stock_kg <= it.reorder_level }
+        }
+    }
+
+    LaunchedEffect(initialNotificationRoute, currentRoute) {
+        if (!initialNotificationRoute.isNullOrBlank() && currentRoute != null && currentRoute != "splash") {
+            navController.navigate(initialNotificationRoute) {
+                launchSingleTop = true
+            }
+            onConsumedNotificationRoute()
         }
     }
 
@@ -119,7 +174,8 @@ fun PHMSApp(viewModel: MainViewModel) {
             isMoreSubRoute(currentRoute)
     )
     val showHeader = currentRoute != null && currentRoute != "onboarding" && currentRoute != "splash" && !currentRoute.startsWith("pig_detail") &&
-            !currentRoute.startsWith("add_edit_pig") && !currentRoute.startsWith("sale_flow") && !currentRoute.startsWith("help_center")
+            !currentRoute.startsWith("add_edit_pig") && !currentRoute.startsWith("sale_flow") &&
+            !currentRoute.startsWith("help_center") && !currentRoute.startsWith("educate")
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -213,20 +269,38 @@ fun PHMSApp(viewModel: MainViewModel) {
             composable("alerts") { AlertsScreen(viewModel, navController) }
             composable("feed") { FeedScreen(viewModel) }
             composable("more") { MoreScreen(navController) }
-            composable("health") { HealthScreen(viewModel) }
+            composable(
+                route = "health?tab={tab}",
+                arguments = listOf(navArgument("tab") { type = NavType.IntType; defaultValue = 0 })
+            ) { backStack ->
+                val tab = backStack.arguments?.getInt("tab") ?: 0
+                HealthScreen(viewModel = viewModel, initialTab = tab)
+            }
             composable("breeding") { BreedingScreen(viewModel) }
             composable("market") {
                 MarketScreen(viewModel, onStartSale = { navController.navigate("sale_flow") })
             }
             composable("reports") { ReportsHubScreen(viewModel) }
+            composable("expenses") { ExpensesScreen(viewModel, navController) }
             composable("settings") { SettingsScreen(viewModel) }
-                            composable("educate") { EducateMeScreen(viewModel, navController) }
+            composable("educate") {
+                FarmGuideScreen(viewModel = viewModel, navController = navController, initialTab = 1)
+            }
             composable(
-                route = "help_center?autoTour={autoTour}",
-                arguments = listOf(navArgument("autoTour") { type = NavType.BoolType; defaultValue = false })
+                route = "help_center?autoTour={autoTour}&tab={tab}",
+                arguments = listOf(
+                    navArgument("autoTour") { type = NavType.BoolType; defaultValue = false },
+                    navArgument("tab") { type = NavType.IntType; defaultValue = 0 }
+                )
             ) { backStack ->
                 val autoTour = backStack.arguments?.getBoolean("autoTour") ?: false
-                HelpCenterScreen(viewModel = viewModel, navController = navController, autoStartTour = autoTour)
+                val initialTab = backStack.arguments?.getInt("tab") ?: 0
+                FarmGuideScreen(
+                    viewModel = viewModel,
+                    navController = navController,
+                    autoStartTour = autoTour,
+                    initialTab = initialTab
+                )
             }
             composable(
                 route = "pig_detail/{pigId}",

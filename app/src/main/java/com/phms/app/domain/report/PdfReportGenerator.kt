@@ -78,9 +78,10 @@ object PdfReportGenerator {
             appendLine()
             appendLine("💰 FINANCIAL PROFIT & LOSS")
             appendLine("• Sales Revenue: KSh ${pnl?.totalRevenue?.toInt() ?: 0}")
+            appendLine("• Pig Purchases & Transport: -KSh ${pnl?.pigPurchasesCost?.toInt() ?: 0}")
             appendLine("• Feed Expenses: -KSh ${pnl?.feedCost?.toInt() ?: 0}")
             appendLine("• Health & Vet: -KSh ${pnl?.healthCost?.toInt() ?: 0}")
-            appendLine("• Labor & Overhead (Est): -KSh ${pnl?.estimatedLaborCost?.toInt() ?: 0}")
+            appendLine("• Overheads & Labor: -KSh ${pnl?.overheadsCost?.toInt() ?: 0}")
             val net = pnl?.netProfit?.toInt() ?: 0
             val profitIcon = if (net >= 0) "✅" else "⚠️"
             appendLine("• NET PROFIT/LOSS: $profitIcon KSh $net")
@@ -173,9 +174,10 @@ object PdfReportGenerator {
         drawSectionHeader("Financial Profit & Loss Statement", "💰")
         val pnl = report?.pnl
         drawTableRow("Gross Sales Revenue", "KSh ${pnl?.totalRevenue?.toInt() ?: 0}", isPositive = true)
+        drawTableRow("Pig Purchases & Transport", "- KSh ${pnl?.pigPurchasesCost?.toInt() ?: 0}", isPositive = false)
         drawTableRow("Feed Procurement & Ingredients", "- KSh ${pnl?.feedCost?.toInt() ?: 0}", isPositive = false)
         drawTableRow("Veterinary & Medication Expenses", "- KSh ${pnl?.healthCost?.toInt() ?: 0}", isPositive = false)
-        drawTableRow("Labor, Utilities & Operational Overhead (Est.)", "- KSh ${pnl?.estimatedLaborCost?.toInt() ?: 0}", isPositive = false)
+        drawTableRow("Labor, Utilities & Overheads", "- KSh ${pnl?.overheadsCost?.toInt() ?: 0}", isPositive = false)
         val net = pnl?.netProfit?.toInt() ?: 0
         drawTableRow("NET OPERATING PROFIT / LOSS", "KSh $net", isBold = true, isPositive = net >= 0)
 
@@ -187,7 +189,7 @@ object PdfReportGenerator {
         drawTableRow("Total Active Herd", "${herd?.totalActivePigs ?: 0} pigs", isBold = true)
         drawTableRow("Piglets (< 4 weeks)", "${herd?.pigletsCount ?: 0} pigs")
         drawTableRow("Weaners (4 - 10 weeks)", "${herd?.weanersCount ?: 0} pigs")
-        drawTableRow("Growers & Finishers", "${herd?.finishersCount ?: 0} pigs")
+        drawTableRow("Growers & Finishers", "${(herd?.growersCount ?: 0) + (herd?.finishersCount ?: 0)} pigs")
         drawTableRow("Breeding Sows & Gilts", "${(herd?.sowsCount ?: 0) + (herd?.giltsCount ?: 0)} heads")
         drawTableRow("Breeding Boars", "${herd?.boarsCount ?: 0} heads")
         if ((herd?.totalBornAliveInPeriod ?: 0) > 0 || (herd?.totalWeanedInPeriod ?: 0) > 0) {

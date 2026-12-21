@@ -61,66 +61,101 @@ class PHMSRepository(val db: AppDatabase) {
         notes: String? = null,
         date: Long = System.currentTimeMillis()
     ): Long = withContext(Dispatchers.IO) {
-        val totalConsumedKg = quantityPerPigKg * numPigs
+        val totalConsumedKg = Math.round((quantityPerPigKg * numPigs) * 100.0) / 100.0
 
-        val logId = feedDao.insertFeedingLog(
-            FeedingLogEntity(
-                pen_id = penId,
-                batch_id = batchId,
-                pig_id = pigId,
-                ingredient_id = ingredientId,
-                date = date,
-                feeding_time = feedingTime,
-                feed_type = feedType,
-                quantity_kg = totalConsumedKg,
-                num_pigs = numPigs,
-                target_scope = targetScope,
-                category = category,
-                mixed_batch_id = mixedBatchId,
-                notes = notes
+        db.withTransaction {
+            var snapshotCostPerKg = 0.0
+            var actualDeductedKg = 0.0
+
+            // Deduct from mixed batch if fed from one
+            if (mixedBatchId != null) {
+                val batch = mixedBatchDao.getMixedBatchById(mixedBatchId)
+                if (batch != null) {
+                    snapshotCostPerKg = batch.cost_per_kg
+                    actualDeductedKg = minOf(batch.remaining_kg.coerceAtLeast(0.0), totalConsumedKg)
+                    if (actualDeductedKg > 0.0) {
+                        mixedBatchDao.deductFromBatch(mixedBatchId, actualDeductedKg)
+                    }
+                }
+            } else if (ingredientId != null) {
+                val ing = feedDao.getIngredientById(ingredientId)
+                if (ing != null) {
+                    snapshotCostPerKg = ing.cost_per_kg
+                    actualDeductedKg = minOf(ing.stock_kg.coerceAtLeast(0.0), totalConsumedKg)
+                    if (actualDeductedKg > 0.0) {
+                        feedDao.deductStock(ingredientId, actualDeductedKg)
+                    }
+                }
+            }
+
+            feedDao.insertFeedingLog(
+                FeedingLogEntity(
+                    pen_id = penId,
+                    batch_id = batchId,
+                    pig_id = pigId,
+                    ingredient_id = ingredientId,
+                    date = date,
+                    feeding_time = feedingTime,
+                    feed_type = feedType,
+                    quantity_kg = totalConsumedKg,
+                    num_pigs = numPigs,
+                    target_scope = targetScope,
+                    category = category,
+                    mixed_batch_id = mixedBatchId,
+                    notes = notes,
+                    cost_per_kg = snapshotCostPerKg,
+                    deducted_kg = actualDeductedKg
+                )
             )
-        )
-
-        // Deduct from ingredient stock if linked
-        if (ingredientId != null) {
-            feedDao.deductStock(ingredientId, totalConsumedKg)
         }
-
-        // Deduct from mixed batch if fed from one
-        if (mixedBatchId != null) {
-            mixedBatchDao.deductFromBatch(mixedBatchId, totalConsumedKg)
-        }
-
-        logId
     }
 
     suspend fun deleteFeedingLog(logId: Long) = withContext(Dispatchers.IO) {
-        val log = feedDao.getFeedingLogById(logId)
-        if (log != null) {
-            if (log.mixed_batch_id != null && log.quantity_kg > 0) {
-                mixedBatchDao.addStockToBatch(log.mixed_batch_id, log.quantity_kg)
-            } else if (log.ingredient_id != null && log.quantity_kg > 0) {
-                feedDao.addStock(log.ingredient_id, log.quantity_kg)
+        db.withTransaction {
+            val log = feedDao.getFeedingLogById(logId)
+            if (log != null) {
+                // Use exact deducted_kg snapshot for v10+ logs; fall back to quantity_kg for legacy v9 (null)
+                val restoreKg = log.deducted_kg ?: log.quantity_kg
+                if (restoreKg > 0.0) {
+                    if (log.mixed_batch_id != null) {
+                        mixedBatchDao.addStockToBatch(log.mixed_batch_id, restoreKg)
+                    } else if (log.ingredient_id != null) {
+                        feedDao.addStock(log.ingredient_id, restoreKg)
+                    }
+                }
+                feedDao.deleteFeedingLogById(logId)
             }
-            feedDao.deleteFeedingLogById(logId)
+        }
+    }
+
+    suspend fun ensureDefaultGrowthStages() = withContext(Dispatchers.IO) {
+        if (growthStageDao.getAllStagesSync().isEmpty()) {
+            growthStageDao.insertStages(com.phms.app.domain.calculator.FeedCalculator.DEFAULT_STAGES)
         }
     }
 
     suspend fun clearFeedData(
         clearLogs: Boolean = true,
         clearBatches: Boolean = true,
-        clearIngredients: Boolean = false
+        clearIngredients: Boolean = false,
+        clearPurchases: Boolean = false
     ) = withContext(Dispatchers.IO) {
-        if (clearLogs) {
-            feedDao.deleteAllFeedingLogs()
+        db.withTransaction {
+            if (clearLogs) {
+                feedDao.deleteAllFeedingLogs()
+            }
+            if (clearBatches) {
+                mixedBatchDao.deleteAllMixedBatches()
+            }
+            if (clearIngredients) {
+                feedDao.deleteAllIngredients()
+            }
+            if (clearPurchases) {
+                feedDao.deleteAllFeedPurchases()
+                expenseDao.deleteFeedExpenses()
+            }
+            alertDao.deleteAlertsByType("Low Feed")
         }
-        if (clearBatches) {
-            mixedBatchDao.deleteAllMixedBatches()
-        }
-        if (clearIngredients) {
-            feedDao.deleteAllIngredients()
-        }
-        alertDao.deleteAlertsByType("Low Feed")
     }
 
     /**
@@ -142,48 +177,51 @@ class PHMSRepository(val db: AppDatabase) {
         items: List<IngredientMixItem>,
         batchLabel: String? = null
     ): Long = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        val includedItems = items.filter { it.include && it.ingredientId != null }
-        val skippedItems = items.filter { !it.include || it.ingredientId == null }
-        val isComplete = skippedItems.isEmpty()
+        db.withTransaction {
+            val now = System.currentTimeMillis()
+            val includedItems = items.filter { it.include && it.ingredientId != null && it.kgNeeded > 0.0 }
+            val skippedItems = items.filter { !it.include || it.ingredientId == null }
+            val isComplete = skippedItems.isEmpty()
 
-        // Deduct stock from each included ingredient
-        includedItems.forEach { item ->
-            if (item.ingredientId != null) {
-                feedDao.deductStock(item.ingredientId, item.kgNeeded)
+            // Deduct stock atomically from each included ingredient
+            includedItems.forEach { item ->
+                if (item.ingredientId != null) {
+                    feedDao.deductStock(item.ingredientId, item.kgNeeded)
+                }
             }
+
+            // Compute actual batch weight (sum of included kgs)
+            val actualKg = includedItems.sumOf { it.kgNeeded }
+            val totalCost = includedItems.sumOf { it.kgNeeded * it.costPerKg }
+            val costPerKg = if (actualKg > 0.0) totalCost / actualKg else 0.0
+
+            val esc = { s: String -> s.replace("\\", "\\\\").replace("\"", "\\\"") }
+            // Build JSON for included ingredients
+            val usedJson = "[" + includedItems.joinToString(",") { item ->
+                "{\"name\":\"${esc(item.name)}\",\"kg\":${item.kgNeeded},\"cost_per_kg\":${item.costPerKg}}"
+            } + "]"
+            val skippedJson = "[" + skippedItems.joinToString(",") { "\"${esc(it.name)}\"" } + "]"
+
+            val name = batchLabel ?: run {
+                val sdf = java.text.SimpleDateFormat("dd MMM", java.util.Locale.getDefault())
+                "${formulaName} Mix - ${actualKg.toInt()} kg (${sdf.format(java.util.Date(now))})"
+            }
+
+            val batch = MixedBatchEntity(
+                name = name,
+                formula_name = formulaName,
+                total_kg = actualKg,
+                remaining_kg = actualKg,
+                cost_per_kg = costPerKg,
+                total_cost = totalCost,
+                ingredients_used_json = usedJson,
+                skipped_ingredients_json = skippedJson,
+                is_complete_formula = isComplete,
+                created_date = now
+            )
+
+            mixedBatchDao.insertMixedBatch(batch)
         }
-
-        // Compute actual batch weight (sum of included kgs)
-        val actualKg = includedItems.sumOf { it.kgNeeded }
-        val totalCost = includedItems.sumOf { it.kgNeeded * it.costPerKg }
-        val costPerKg = if (actualKg > 0) totalCost / actualKg else 0.0
-
-        // Build JSON for included ingredients
-        val usedJson = "[" + includedItems.joinToString(",") { item ->
-            "{\"name\":\"${item.name}\",\"kg\":${item.kgNeeded},\"cost_per_kg\":${item.costPerKg}}"
-        } + "]"
-        val skippedJson = "[" + skippedItems.joinToString(",") { "\"${it.name}\"" } + "]"
-
-        val name = batchLabel ?: run {
-            val sdf = java.text.SimpleDateFormat("dd MMM", java.util.Locale.getDefault())
-            "${formulaName} Mix  -  ${actualKg.toInt()} kg (${sdf.format(java.util.Date(now))})"
-        }
-
-        val batch = MixedBatchEntity(
-            name = name,
-            formula_name = formulaName,
-            total_kg = actualKg,
-            remaining_kg = actualKg,
-            cost_per_kg = costPerKg,
-            total_cost = totalCost,
-            ingredients_used_json = usedJson,
-            skipped_ingredients_json = skippedJson,
-            is_complete_formula = isComplete,
-            created_date = now
-        )
-
-        mixedBatchDao.insertMixedBatch(batch)
     }
 
     suspend fun registerPreMixedBatch(
@@ -243,70 +281,103 @@ class PHMSRepository(val db: AppDatabase) {
         addedCost: Double,
         deductIngredientId: Long? = null
     ) = withContext(Dispatchers.IO) {
-        val batch = mixedBatchDao.getMixedBatchById(batchId) ?: return@withContext
-        val newTotalKg = batch.total_kg + addedKg
-        val newRemainingKg = batch.remaining_kg + addedKg
-        val newTotalCost = batch.total_cost + addedCost
-        val newCostPerKg = if (newTotalKg > 0.0) newTotalCost / newTotalKg else batch.cost_per_kg
-        val now = System.currentTimeMillis()
+        db.withTransaction {
+            val batch = mixedBatchDao.getMixedBatchById(batchId) ?: return@withTransaction
+            val newTotalKg = batch.total_kg + addedKg
+            val newRemainingKg = batch.remaining_kg + addedKg
+            val newTotalCost = batch.total_cost + addedCost
+            // Value the remaining feed pool accurately so additive cost isn't diluted across already-fed kg
+            val newCostPerKg = when {
+                batch.remaining_kg > 0.0 && newRemainingKg > 0.0 -> {
+                    ((batch.remaining_kg * batch.cost_per_kg) + addedCost) / newRemainingKg
+                }
+                addedKg > 0.0 && newRemainingKg > 0.0 -> {
+                    addedCost / newRemainingKg
+                }
+                newTotalKg > 0.0 -> newTotalCost / newTotalKg
+                else -> batch.cost_per_kg
+            }
+            val now = System.currentTimeMillis()
 
-        val qtyStr = if (addedKg % 1.0 == 0.0) "${addedKg.toInt()}kg" else String.format(java.util.Locale.US, "%.2fkg", addedKg)
-        val noteAddition = "Added $qtyStr $additiveName (+KSh ${addedCost.toInt()})"
-        val updatedNotes = if (batch.notes.isNullOrBlank()) noteAddition else "${batch.notes} • $noteAddition"
+            val qtyStr = if (addedKg % 1.0 == 0.0) "${addedKg.toInt()}kg" else String.format(java.util.Locale.US, "%.2fkg", addedKg)
+            val noteAddition = "Added $qtyStr $additiveName (+KSh ${addedCost.toInt()})"
+            val updatedNotes = if (batch.notes.isNullOrBlank()) noteAddition else "${batch.notes} • $noteAddition"
 
-        // Update ingredients_used_json to include the additive
-        val costPerKg = if (addedKg > 0.0) addedCost / addedKg else 0.0
-        val escapedName = additiveName.replace("\"", "\\\"")
-        val itemJson = "{\"name\":\"$escapedName (Additive)\",\"kg\":$addedKg,\"cost_per_kg\":$costPerKg}"
-        val curJson = batch.ingredients_used_json.trim()
-        val updatedIngredientsJson = if (curJson.isBlank() || curJson == "[]") {
-            "[$itemJson]"
-        } else if (curJson.endsWith("]")) {
-            curJson.substring(0, curJson.length - 1) + ",$itemJson]"
-        } else {
-            "[$itemJson]"
-        }
+            // Update ingredients_used_json to include the additive
+            val costPerKg = if (addedKg > 0.0) addedCost / addedKg else 0.0
+            val escapedName = additiveName.replace("\"", "\\\"")
+            val itemJson = "{\"name\":\"$escapedName (Additive)\",\"kg\":$addedKg,\"cost_per_kg\":$costPerKg}"
+            val curJson = batch.ingredients_used_json.trim()
+            val updatedIngredientsJson = if (curJson.isBlank() || curJson == "[]") {
+                "[$itemJson]"
+            } else if (curJson.endsWith("]")) {
+                curJson.substring(0, curJson.length - 1) + ",$itemJson]"
+            } else {
+                "[$itemJson]"
+            }
 
-        val updatedBatch = batch.copy(
-            total_kg = newTotalKg,
-            remaining_kg = newRemainingKg,
-            total_cost = newTotalCost,
-            cost_per_kg = newCostPerKg,
-            ingredients_used_json = updatedIngredientsJson,
-            notes = updatedNotes
-        )
-        mixedBatchDao.updateMixedBatch(updatedBatch)
+            val updatedBatch = batch.copy(
+                total_kg = newTotalKg,
+                remaining_kg = newRemainingKg,
+                total_cost = newTotalCost,
+                cost_per_kg = newCostPerKg,
+                ingredients_used_json = updatedIngredientsJson,
+                notes = updatedNotes
+            )
+            mixedBatchDao.updateMixedBatch(updatedBatch)
 
-        // Deduct inventory if selected
-        if (deductIngredientId != null && deductIngredientId > 0L) {
-            val ing = feedDao.getIngredientById(deductIngredientId)
-            if (ing != null) {
-                val newStock = (ing.stock_kg - addedKg).coerceAtLeast(0.0)
-                feedDao.updateIngredient(ing.copy(stock_kg = newStock))
+            // Deduct inventory if selected
+            if (deductIngredientId != null && deductIngredientId > 0L) {
+                val ing = feedDao.getIngredientById(deductIngredientId)
+                if (ing != null) {
+                    val newStock = (ing.stock_kg - addedKg).coerceAtLeast(0.0)
+                    feedDao.updateIngredient(ing.copy(stock_kg = newStock))
+                }
+            }
+
+            // Only record a new purchase / expense when additive came from outside inventory (not already bought into stock)
+            val deductedFromExistingStock = deductIngredientId != null && deductIngredientId > 0L
+            if (!deductedFromExistingStock && addedCost > 0.0) {
+                feedDao.insertPurchase(
+                    FeedPurchaseEntity(
+                        ingredient_id = 0L,
+                        date = now,
+                        quantity_kg = addedKg,
+                        total_cost = addedCost
+                    )
+                )
+                expenseDao.insertExpense(
+                    ExpenseEntity(
+                        category = "Feed",
+                        amount = addedCost,
+                        date = now,
+                        target_scope = "Herd",
+                        payee = "Additive Supplier",
+                        notes = "Additive: $additiveName ($qtyStr) added to ${batch.name}"
+                    )
+                )
             }
         }
+    }
 
-        // Register expense and purchase if cost was incurred
-        if (addedCost > 0.0) {
-            feedDao.insertPurchase(
-                FeedPurchaseEntity(
-                    ingredient_id = deductIngredientId ?: 0L,
-                    date = now,
-                    quantity_kg = addedKg,
-                    total_cost = addedCost
-                )
+    suspend fun adjustMixedBatchStock(
+        batchId: Long,
+        newRemainingKg: Double,
+        newCostPerKg: Double? = null
+    ) = withContext(Dispatchers.IO) {
+        val batch = mixedBatchDao.getMixedBatchById(batchId) ?: return@withContext
+        val clampedRem = newRemainingKg.coerceAtLeast(0.0)
+        val newTotalKg = maxOf(batch.total_kg, clampedRem)
+        val effCostPerKg = (newCostPerKg ?: batch.cost_per_kg).coerceAtLeast(0.0)
+        val updatedTotalCost = if (newCostPerKg != null) newTotalKg * effCostPerKg else batch.total_cost
+        mixedBatchDao.updateMixedBatch(
+            batch.copy(
+                remaining_kg = clampedRem,
+                total_kg = newTotalKg,
+                cost_per_kg = effCostPerKg,
+                total_cost = updatedTotalCost
             )
-            expenseDao.insertExpense(
-                ExpenseEntity(
-                    category = "Feed",
-                    amount = addedCost,
-                    date = now,
-                    target_scope = "Herd",
-                    payee = "Additive Supplier",
-                    notes = "Additive: $additiveName ($qtyStr) added to ${batch.name}"
-                )
-            )
-        }
+        )
     }
 
     suspend fun addAdditiveToIngredient(
@@ -358,9 +429,9 @@ class PHMSRepository(val db: AppDatabase) {
 
     suspend fun savePig(pig: PigEntity): Long {
         val pigId = pigDao.insertPig(pig)
-        // Log purchase expense if applicable
-        if (pig.source.equals("Purchased", true) && (pig.purchase_price ?: 0.0) > 0.0) {
-            val totalCost = (pig.purchase_price ?: 0.0) + (pig.transport_cost ?: 0.0)
+        // Log purchase + transport expense whenever cost is entered
+        val totalCost = (pig.purchase_price ?: 0.0) + (pig.transport_cost ?: 0.0)
+        if (totalCost > 0.0) {
             expenseDao.insertExpense(
                 ExpenseEntity(
                     category = "Purchase",
@@ -368,12 +439,88 @@ class PHMSRepository(val db: AppDatabase) {
                     date = System.currentTimeMillis(),
                     target_scope = "Single Pig",
                     target_id = pig.tag_number,
-                    payee = pig.origin_farm ?: "Breeder",
+                    payee = pig.origin_farm?.ifBlank { "Breeder" } ?: "Breeder",
                     notes = "Purchase of pig #${pig.tag_number} from ${pig.origin_farm ?: "Unknown farm"}"
                 )
             )
         }
         return pigId
+    }
+
+    suspend fun updatePigWithExpenses(pig: PigEntity) = withContext(Dispatchers.IO) {
+        val oldPig = pigDao.getPigById(pig.id)
+        pigDao.updatePig(pig)
+        val totalCost = (pig.purchase_price ?: 0.0) + (pig.transport_cost ?: 0.0)
+        val allPurchases = expenseDao.getAllExpensesSync().filter {
+            it.category.equals("Purchase", ignoreCase = true) ||
+                it.category.equals("Pig Purchase", ignoreCase = true)
+        }
+        val oldTag = oldPig?.tag_number
+        val matching = allPurchases.filter { exp ->
+            exp.target_id.equals(pig.tag_number, ignoreCase = true) ||
+                exp.notes.orEmpty().contains("#${pig.tag_number}", ignoreCase = true) ||
+                (oldTag != null && (exp.target_id.equals(oldTag, ignoreCase = true) ||
+                    exp.notes.orEmpty().contains("#$oldTag", ignoreCase = true)))
+        }
+        if (totalCost > 0.0) {
+            if (matching.isNotEmpty()) {
+                val primary = matching.first()
+                expenseDao.updateExpense(
+                    primary.copy(
+                        amount = totalCost,
+                        target_id = pig.tag_number,
+                        payee = pig.origin_farm?.ifBlank { primary.payee } ?: primary.payee,
+                        notes = "Purchase of pig #${pig.tag_number} from ${pig.origin_farm ?: "Unknown farm"}"
+                    )
+                )
+                matching.drop(1).forEach { expenseDao.deleteExpenseById(it.id) }
+            } else {
+                expenseDao.insertExpense(
+                    ExpenseEntity(
+                        category = "Purchase",
+                        amount = totalCost,
+                        date = System.currentTimeMillis(),
+                        target_scope = "Single Pig",
+                        target_id = pig.tag_number,
+                        payee = pig.origin_farm?.ifBlank { "Breeder" } ?: "Breeder",
+                        notes = "Purchase of pig #${pig.tag_number} from ${pig.origin_farm ?: "Unknown farm"}"
+                    )
+                )
+            }
+        } else if (matching.isNotEmpty()) {
+            matching.forEach { expenseDao.deleteExpenseById(it.id) }
+        }
+        Unit
+    }
+
+    suspend fun syncMissingPigPurchaseExpensesIfNeeded() = withContext(Dispatchers.IO) {
+        val allPigs = pigDao.getAllPigsSync()
+        val allExpenses = expenseDao.getAllExpensesSync().filter {
+            it.category.equals("Purchase", ignoreCase = true) ||
+                it.category.equals("Pig Purchase", ignoreCase = true)
+        }
+        allPigs.forEach { pig ->
+            val expectedCost = (pig.purchase_price ?: 0.0) + (pig.transport_cost ?: 0.0)
+            if (expectedCost > 0.0) {
+                val hasRow = allExpenses.any { exp ->
+                    exp.target_id.equals(pig.tag_number, ignoreCase = true) ||
+                        exp.notes.orEmpty().contains("#${pig.tag_number}", ignoreCase = true)
+                }
+                if (!hasRow) {
+                    expenseDao.insertExpense(
+                        ExpenseEntity(
+                            category = "Purchase",
+                            amount = expectedCost,
+                            date = pig.birth_date.coerceAtMost(System.currentTimeMillis()),
+                            target_scope = "Single Pig",
+                            target_id = pig.tag_number,
+                            payee = pig.origin_farm?.ifBlank { "Breeder" } ?: "Breeder",
+                            notes = "Purchase of pig #${pig.tag_number} from ${pig.origin_farm ?: "Unknown farm"}"
+                        )
+                    )
+                }
+            }
+        }
     }
 
     suspend fun updatePigStatus(pigId: Long, status: String) = pigDao.updatePigStatus(pigId, status)
@@ -385,7 +532,7 @@ class PHMSRepository(val db: AppDatabase) {
         return id
     }
 
-    // Health Event Logging (Individual, Category, Herd)
+    // Health Event Logging (Individual, Selected Pigs, Category, Herd)
     suspend fun logHealthEvent(
         targetScope: String,
         targetPigId: Long?,
@@ -400,107 +547,85 @@ class PHMSRepository(val db: AppDatabase) {
         diseaseName: String? = null,
         ageWeeks: Int? = null,
         weightKg: Double? = null,
-        repeatIntervalDays: Int = 0
+        repeatIntervalDays: Int = 0,
+        route: String? = null,
+        targetPigIds: List<Long>? = null
     ) {
         val now = System.currentTimeMillis()
-        when (targetScope) {
-            "Single Pig" -> {
-                if (targetPigId != null) {
-                    healthDao.insertHealthEvent(
-                        HealthEventEntity(
-                            pig_id = targetPigId,
-                            date = now,
-                            type = type,
-                            product = product,
-                            dosage = dosage,
-                            route = "Oral/Inj",
-                            withdrawal_days = withdrawalDays,
-                            vet_name = vetName,
-                            target_scope = "Single Pig",
-                            cost = cost,
-                            notes = notes,
-                            disease_name = diseaseName,
-                            age_weeks = ageWeeks,
-                            weight_kg = weightKg,
-                            repeat_interval_days = repeatIntervalDays
-                        )
-                    )
-                }
-            }
+        val cleanRoute = route?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedTargetIds: List<Long> = when (targetScope) {
+            "Single Pig" -> listOfNotNull(targetPigId)
+            "Selected Pigs" -> targetPigIds.orEmpty().distinct()
             "Category" -> {
                 val pigs = pigDao.getActivePigsSync()
-                val targetPigs = when (targetCategory) {
+                when (targetCategory) {
                     "Piglets" -> pigs.filter { it.current_stage_id == 1L }
                     "Weaners" -> pigs.filter { it.current_stage_id == 2L }
                     "Growers" -> pigs.filter { it.current_stage_id == 3L }
-                    "Finishers" -> pigs.filter { it.current_stage_id == 4L }
-                    "Sows" -> pigs.filter { it.sex.equals("F", true) }
-                    "Boars" -> pigs.filter { it.sex.equals("M", true) }
+                    "Finishers" -> pigs.filter { it.current_stage_id in listOf(4L, 5L) }
+                    "Sows" -> pigs.filter { it.sex.equals("F", true) && it.current_stage_id !in listOf(1L, 2L, 3L) && it.current_stage_id != 8L }
+                    "Gilts" -> pigs.filter { it.sex.equals("F", true) && it.current_stage_id == 8L }
+                    "Boars" -> pigs.filter { it.sex.equals("M", true) && it.current_stage_id !in listOf(1L, 2L, 3L) }
                     else -> pigs
-                }
-                for (pig in targetPigs) {
-                    healthDao.insertHealthEvent(
-                        HealthEventEntity(
-                            pig_id = pig.id,
-                            date = now,
-                            type = type,
-                            product = product,
-                            dosage = dosage,
-                            route = "Group Treatment",
-                            vet_name = vetName,
-                            target_scope = "Category",
-                            target_category = targetCategory,
-                            cost = if (targetPigs.isNotEmpty()) cost / targetPigs.size else cost,
-                            notes = notes,
-                            disease_name = diseaseName,
-                            age_weeks = ageWeeks,
-                            weight_kg = weightKg,
-                            repeat_interval_days = repeatIntervalDays
-                        )
-                    )
-                }
+                }.map { it.id }
             }
-            "Herd" -> {
-                val pigs = pigDao.getActivePigsSync()
-                for (pig in pigs) {
-                    healthDao.insertHealthEvent(
-                        HealthEventEntity(
-                            pig_id = pig.id,
-                            date = now,
-                            type = type,
-                            product = product,
-                            dosage = dosage,
-                            route = "Herd Mass Admin",
-                            vet_name = vetName,
-                            target_scope = "Herd",
-                            cost = if (pigs.isNotEmpty()) cost / pigs.size else cost,
-                            notes = notes,
-                            disease_name = diseaseName,
-                            age_weeks = ageWeeks,
-                            weight_kg = weightKg,
-                            repeat_interval_days = repeatIntervalDays
-                        )
-                    )
-                }
-            }
+            "Herd" -> pigDao.getActivePigsSync().map { it.id }
+            else -> listOfNotNull(targetPigId)
         }
+
+        val defaultRoute = when (targetScope) {
+            "Single Pig" -> "Oral/Inj"
+            "Category", "Selected Pigs" -> "Group Treatment"
+            "Herd" -> "Herd Mass Admin"
+            else -> "Oral/Inj"
+        }
+        val finalRoute = cleanRoute ?: defaultRoute
+        val costPerPig = if (resolvedTargetIds.isNotEmpty()) cost / resolvedTargetIds.size else cost
+
+        for (pigId in resolvedTargetIds) {
+            healthDao.insertHealthEvent(
+                HealthEventEntity(
+                    pig_id = pigId,
+                    date = now,
+                    type = type,
+                    product = product,
+                    dosage = dosage,
+                    route = finalRoute,
+                    withdrawal_days = withdrawalDays,
+                    vet_name = vetName,
+                    target_scope = targetScope,
+                    target_category = if (targetScope == "Category") targetCategory else null,
+                    cost = costPerPig,
+                    notes = notes,
+                    disease_name = diseaseName,
+                    age_weeks = ageWeeks,
+                    weight_kg = weightKg,
+                    repeat_interval_days = repeatIntervalDays
+                )
+            )
+        }
+
         // Schedule a repeat-dose alert if requested.
         // Alert surfaces 7 days before the due date so the farmer has time to prepare.
-        if (repeatIntervalDays > 0) {
+        if (repeatIntervalDays > 0 && resolvedTargetIds.isNotEmpty()) {
             val dueDate   = now + repeatIntervalDays.toLong() * 24 * 60 * 60 * 1000L
             val alertDate = dueDate - 7 * 24 * 60 * 60 * 1000L   // 7-day advance warning
             val scopeLabel = when (targetScope) {
-                "Single Pig" -> "Pig #${targetPigId ?: "?"}"
+                "Single Pig" -> {
+                    val pigTag = targetPigId?.let { pigDao.getPigById(it)?.tag_number }
+                    if (pigTag != null) "Pig #$pigTag" else "Pig #${targetPigId ?: "?"}"
+                }
+                "Selected Pigs" -> "${resolvedTargetIds.size} selected pig(s)"
                 "Category"   -> targetCategory ?: "Category"
                 else         -> "Full Herd"
             }
             val dateFmt = java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.getDefault())
             alertDao.insertAlert(
                 AlertEntity(
-                    type = type.uppercase(),
+                    type = type,
                     priority = "High",
-                    related_pig_id = if (targetScope == "Single Pig") targetPigId else null,
-                    message = "🔁 $type due ${dateFmt.format(java.util.Date(dueDate))}: $product ($dosage) for $scopeLabel  -  due in 7 days",
+                    related_pig_id = if (resolvedTargetIds.size == 1) resolvedTargetIds.first() else null,
+                    message = "Repeat $type due ${dateFmt.format(java.util.Date(dueDate))}: $product ($dosage) for $scopeLabel",
                     created_date = alertDate,   // surfaces 7 days before due date
                     status = "Active"
                 )
@@ -514,7 +639,12 @@ class PHMSRepository(val db: AppDatabase) {
                     amount = cost,
                     date = now,
                     target_scope = targetScope,
-                    target_id = targetCategory ?: targetPigId?.toString() ?: "Herd",
+                    target_id = when (targetScope) {
+                        "Category" -> targetCategory
+                        "Selected Pigs" -> "${resolvedTargetIds.size} pigs"
+                        "Single Pig" -> targetPigId?.toString()
+                        else -> "Herd"
+                    } ?: "Herd",
                     payee = vetName.ifBlank { "Veterinary Supplier" },
                     notes = "$type - $product ($dosage)"
                 )
@@ -625,6 +755,9 @@ class PHMSRepository(val db: AppDatabase) {
             pigDao.deleteAllPigs()
             batchDao.deleteAllBatches()
             penDao.deleteAllPens()
+            if (growthStageDao.getAllStagesSync().isEmpty()) {
+                growthStageDao.insertStages(com.phms.app.domain.calculator.FeedCalculator.DEFAULT_STAGES)
+            }
         }
     }
 

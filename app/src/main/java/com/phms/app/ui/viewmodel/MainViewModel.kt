@@ -22,7 +22,8 @@ import java.util.concurrent.TimeUnit
 
 class MainViewModel(
     val repository: PHMSRepository,
-    val settingsRepository: SettingsRepository
+    val settingsRepository: SettingsRepository,
+    private val appContext: Context? = null
 ) : ViewModel() {
 
     val activePigs: StateFlow<List<PigEntity>> = repository.allActivePigs
@@ -82,7 +83,7 @@ class MainViewModel(
 
     init {
         checkForAppUpdates()
-        loadTodayFeedingStatus()
+        catchUpAutoFeedingIfEnabled()
         checkAndWipeTestBuyers()
     }
 
@@ -122,8 +123,54 @@ class MainViewModel(
         }
     }
 
+    fun catchUpAutoFeedingIfEnabled() {
+        viewModelScope.launch(Dispatchers.IO) {
+            // Snap any tiny floating-point dust (0 < remaining_kg <= 0.01) to exact 0.0
+            repository.mixedBatchDao.getAllMixedBatchesSync()
+                .filter { it.remaining_kg > 0.0 && it.remaining_kg <= 0.01 }
+                .forEach { repository.mixedBatchDao.updateMixedBatch(it.copy(remaining_kg = 0.0)) }
+
+            val currentSettings = settingsRepository.get()
+            if (currentSettings.autoFeedingEnabled) {
+                val handledDayMs = AutoFeedingEngine.catchUpMissedAutoFeedings(
+                    pigDao = repository.pigDao,
+                    feedDao = repository.feedDao,
+                    growthStageDao = repository.growthStageDao,
+                    breedingDao = repository.breedingDao,
+                    alertDao = repository.alertDao,
+                    mixedBatchDao = repository.mixedBatchDao,
+                    lastAutoFeedDateMs = currentSettings.lastAutoFeedDateMs,
+                    nowMs = System.currentTimeMillis()
+                )
+                if (handledDayMs > currentSettings.lastAutoFeedDateMs) {
+                    settingsRepository.save(settingsRepository.get().copy(lastAutoFeedDateMs = handledDayMs))
+                }
+            }
+            loadTodayFeedingStatus()
+            loadPnL()
+            appContext?.let { ctx ->
+                com.phms.app.notifications.FarmNotificationHelper.evaluateAndNotifyCriticalAlerts(
+                    context = ctx,
+                    db = repository.db,
+                    settings = settingsRepository.get()
+                )
+            }
+        }
+    }
+
+    fun checkCriticalNotifications(context: Context) {
+        viewModelScope.launch(Dispatchers.IO) {
+            com.phms.app.notifications.FarmNotificationHelper.evaluateAndNotifyCriticalAlerts(
+                context = context,
+                db = repository.db,
+                settings = settingsRepository.get()
+            )
+        }
+    }
+
     fun triggerManualDailyFeeding() {
         viewModelScope.launch(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
             AutoFeedingEngine.executeDailyFeeding(
                 pigDao = repository.pigDao,
                 feedDao = repository.feedDao,
@@ -131,10 +178,17 @@ class MainViewModel(
                 breedingDao = repository.breedingDao,
                 alertDao = repository.alertDao,
                 mixedBatchDao = repository.mixedBatchDao,
-                currentTimeMs = System.currentTimeMillis(),
+                currentTimeMs = now,
                 isManualTrigger = true
             )
+            val todayMidnight = AutoFeedingEngine.dayStartMs(now)
+            val cur = settingsRepository.get()
+            if (todayMidnight > cur.lastAutoFeedDateMs) {
+                settingsRepository.save(cur.copy(lastAutoFeedDateMs = todayMidnight))
+            }
             loadTodayFeedingStatus()
+            loadPnL()
+            appContext?.let { checkCriticalNotifications(it) }
         }
     }
 
@@ -146,11 +200,45 @@ class MainViewModel(
                 growthStageDao = repository.growthStageDao,
                 breedingDao = repository.breedingDao,
                 alertDao = repository.alertDao,
+                mixedBatchDao = repository.mixedBatchDao,
                 targetDateMs = targetDateMs
             )
             loadTodayFeedingStatus()
+            loadPnL()
+            appContext?.let { checkCriticalNotifications(it) }
         }
     }
+
+    fun resyncUnlinkedDailyLogs(onComplete: (Int) -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val fixed = AutoFeedingEngine.resyncUnlinkedDailyLogs(
+                pigDao = repository.pigDao,
+                feedDao = repository.feedDao,
+                growthStageDao = repository.growthStageDao,
+                breedingDao = repository.breedingDao,
+                alertDao = repository.alertDao,
+                mixedBatchDao = repository.mixedBatchDao
+            )
+            loadTodayFeedingStatus()
+            loadPnL()
+            appContext?.let { checkCriticalNotifications(it) }
+            withContext(Dispatchers.Main) {
+                onComplete(fixed)
+            }
+        }
+    }
+
+    fun adjustMixedBatchStock(batchId: Long, newRemainingKg: Double, newCostPerKg: Double? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.adjustMixedBatchStock(batchId, newRemainingKg, newCostPerKg)
+            loadTodayFeedingStatus()
+            loadPnL()
+            appContext?.let { checkCriticalNotifications(it) }
+        }
+    }
+
+    private val _pnlWindowDays = MutableStateFlow<Int?>(null)
+    val pnlWindowDays: StateFlow<Int?> = _pnlWindowDays.asStateFlow()
 
     private val _pnlSummary = MutableStateFlow<PnLSummary?>(null)
     val pnlSummary: StateFlow<PnLSummary?> = _pnlSummary.asStateFlow()
@@ -179,6 +267,10 @@ class MainViewModel(
     val isWithdrawalActive: StateFlow<Boolean> = _isWithdrawalActive.asStateFlow()
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.ensureDefaultGrowthStages()
+            repository.syncMissingPigPurchaseExpensesIfNeeded()
+        }
         syncProcuredFeedPurchasesIfNeeded()
         loadPnL()
         loadFarrowingRecords()
@@ -222,28 +314,21 @@ class MainViewModel(
             }
 
             val allBatches = repository.mixedBatchDao.getAllMixedBatchesSync()
-            val totalExistingPurchased = allPurchases.sumOf { it.total_cost }
             for (batch in allBatches) {
-                if (batch.total_kg > 0.0 && batch.cost_per_kg > 0.0) {
+                // Only external pre-mixed batches ("[]") lack underlying ingredient procurement purchases
+                val isPreMixedExternal = batch.ingredients_used_json.trim() == "[]" || batch.ingredients_used_json.isBlank()
+                if (isPreMixedExternal && batch.total_kg > 0.0 && batch.cost_per_kg > 0.0) {
                     val batchCost = if (batch.total_cost > 0.0) batch.total_cost else (batch.total_kg * batch.cost_per_kg)
-                    val batchPurchases = allPurchases.filter { it.ingredient_id == 0L && it.quantity_kg == batch.total_kg }
-                    if (batchPurchases.isEmpty() && totalExistingPurchased < batchCost) {
+                    val matchingBatchPurchase = allPurchases.any {
+                        it.ingredient_id == 0L && kotlin.math.abs(it.quantity_kg - batch.total_kg) < 0.05 && kotlin.math.abs(it.total_cost - batchCost) < 1.0
+                    }
+                    if (!matchingBatchPurchase) {
                         repository.feedDao.insertPurchase(
                             FeedPurchaseEntity(
                                 ingredient_id = 0L,
                                 date = batch.created_date,
                                 quantity_kg = batch.total_kg,
                                 total_cost = batchCost
-                            )
-                        )
-                        repository.logExpense(
-                            ExpenseEntity(
-                                category = "Feed",
-                                amount = batchCost,
-                                date = batch.created_date,
-                                target_scope = "Herd",
-                                payee = "Feed Supplier",
-                                notes = "Feed Batch: ${batch.name} (${batch.total_kg.toInt()}kg @ KSh ${batch.cost_per_kg}/kg)"
                             )
                         )
                         changed = true
@@ -257,17 +342,25 @@ class MainViewModel(
         }
     }
 
+    fun setDashboardPnLWindow(days: Int?) {
+        _pnlWindowDays.value = days
+        val from = if (days == null) 0L else (System.currentTimeMillis() - TimeUnit.DAYS.toMillis(days.toLong()))
+        loadPnL(startDateMs = from)
+    }
+
     fun loadPnL(startDateMs: Long? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            val from = startDateMs ?: (now - TimeUnit.DAYS.toMillis(30))
+            val windowDays = _pnlWindowDays.value
+            val from = startDateMs ?: if (windowDays == null) 0L else (now - TimeUnit.DAYS.toMillis(windowDays.toLong()))
             _pnlSummary.value = PnLCalculator.computePnL(
                 startDateMs = from,
                 feedDao = repository.feedDao,
                 healthDao = repository.healthDao,
                 marketDao = repository.marketDao,
                 pigDao = repository.pigDao,
-                expenseDao = repository.expenseDao
+                expenseDao = repository.expenseDao,
+                endDateMs = Long.MAX_VALUE
             )
         }
     }
@@ -362,7 +455,7 @@ class MainViewModel(
     }
 
     val expenses: StateFlow<List<ExpenseEntity>> = repository.allExpenses
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val formulas: StateFlow<List<FeedFormulaEntity>> = repository.allFormulas
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -433,10 +526,16 @@ class MainViewModel(
     fun clearFeedData(
         clearLogs: Boolean = true,
         clearBatches: Boolean = true,
-        clearIngredients: Boolean = false
+        clearIngredients: Boolean = false,
+        clearPurchases: Boolean = false
     ) {
         viewModelScope.launch {
-            repository.clearFeedData(clearLogs, clearBatches, clearIngredients)
+            repository.clearFeedData(clearLogs, clearBatches, clearIngredients, clearPurchases)
+            if (clearLogs) {
+                // Reset catch-up anchor so cleared log history isn't silently recreated
+                val todayMidnight = AutoFeedingEngine.dayStartMs(System.currentTimeMillis())
+                settingsRepository.save(settingsRepository.get().copy(lastAutoFeedDateMs = todayMidnight))
+            }
             loadPnL()
             loadTodayFeedingStatus()
         }
@@ -475,6 +574,7 @@ class MainViewModel(
             )
             loadPnL()
             loadTodayFeedingStatus()
+            appContext?.let { checkCriticalNotifications(it) }
         }
     }
 
@@ -488,7 +588,10 @@ class MainViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             val id = repository.mixBatch(formulaName, totalBatchKg, items, batchLabel)
             loadPnL()
-            onComplete(id)
+            appContext?.let { checkCriticalNotifications(it) }
+            withContext(Dispatchers.Main) {
+                onComplete(id)
+            }
         }
     }
 
@@ -503,7 +606,10 @@ class MainViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             val id = repository.registerPreMixedBatch(name, formulaName, totalKg, costPerKg, notes)
             loadPnL()
-            onComplete(id)
+            appContext?.let { checkCriticalNotifications(it) }
+            withContext(Dispatchers.Main) {
+                onComplete(id)
+            }
         }
     }
 
@@ -573,13 +679,15 @@ class MainViewModel(
             if (initialWeightKg != null && initialWeightKg > 0.0) {
                 repository.addWeightRecord(newId, initialWeightKg)
             }
+            loadPnL()
         }
     }
 
     fun updatePig(pig: PigEntity) {
         viewModelScope.launch {
-            repository.pigDao.updatePig(pig)
+            repository.updatePigWithExpenses(pig)
             _selectedPig.value = pig
+            loadPnL()
         }
     }
 
@@ -621,7 +729,23 @@ class MainViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             val ing = repository.feedDao.getIngredientById(ingredientId)
             val effectiveCost = if (totalCost > 0.0) totalCost else (addedKg * (ing?.cost_per_kg ?: 0.0))
-            repository.feedDao.addStock(ingredientId, addedKg)
+            if (ing != null && addedKg > 0.0) {
+                val oldStock = ing.stock_kg.coerceAtLeast(0.0)
+                val newStock = oldStock + addedKg
+                val newCostPerKg = if (newStock > 0.0 && effectiveCost > 0.0) {
+                    ((oldStock * ing.cost_per_kg) + effectiveCost) / newStock
+                } else {
+                    ing.cost_per_kg
+                }
+                repository.feedDao.updateIngredient(
+                    ing.copy(
+                        stock_kg = newStock,
+                        cost_per_kg = newCostPerKg
+                    )
+                )
+            } else {
+                repository.feedDao.addStock(ingredientId, addedKg)
+            }
             repository.feedDao.insertPurchase(
                 FeedPurchaseEntity(
                     ingredient_id = ingredientId,
@@ -705,7 +829,7 @@ class MainViewModel(
         targetScope: String, targetPigId: Long?, targetCategory: String?,
         type: String, product: String, dosage: String, cost: Double, vetName: String, notes: String?,
         withdrawalDays: Int = 0, diseaseName: String? = null, ageWeeks: Int? = null, weightKg: Double? = null,
-        repeatIntervalDays: Int = 0
+        repeatIntervalDays: Int = 0, route: String? = null, targetPigIds: List<Long>? = null
     ) {
         viewModelScope.launch {
             repository.logHealthEvent(
@@ -722,30 +846,44 @@ class MainViewModel(
                 diseaseName = diseaseName,
                 ageWeeks = ageWeeks,
                 weightKg = weightKg,
-                repeatIntervalDays = repeatIntervalDays
+                repeatIntervalDays = repeatIntervalDays,
+                route = route,
+                targetPigIds = targetPigIds
             )
-            if (cost > 0.0) {
-                repository.logExpense(
-                    ExpenseEntity(
-                        category = "Health & Vet",
-                        amount = cost,
-                        date = System.currentTimeMillis(),
-                        target_scope = targetScope,
-                        target_id = targetPigId?.toString() ?: targetCategory ?: "Herd",
-                        payee = vetName.ifBlank { "Veterinary Supplier" },
-                        notes = "Health Event ($type): ${diseaseName ?: product}"
-                    )
-                )
-            }
-            if (targetPigId != null) {
-                _selectedPigHealth.value = repository.healthDao.getEventsForPigSync(targetPigId)
+            val refreshPigId = _selectedPig.value?.id ?: targetPigId
+            if (refreshPigId != null) {
+                _selectedPigHealth.value = repository.healthDao.getEventsForPigSync(refreshPigId)
+                _isWithdrawalActive.value = WithdrawalTracker.isWithdrawalActive(refreshPigId, repository.healthDao)
             }
             loadPnL()
+            // Auto-resolve any vaccination alerts whose protocol is now up to date
+            val curSettings = settingsRepository.get()
+            if (curSettings.alertVaccination) {
+                syncVaccinationAlertsNow()
+            }
+        }
+    }
+
+    private suspend fun syncVaccinationAlertsNow() = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val active = repository.pigDao.getActivePigsSync()
+        val pregs = repository.breedingDao.getActivePregnanciesSync()
+        val events = repository.healthDao.getAllEventsSync()
+        val report = com.phms.app.domain.engine.VaccinationEngine.evaluateHerd(active, pregs, events, now)
+        val activeAlerts = repository.alertDao.getActiveAlertsSync(now).filter {
+            it.status == "Active" && it.type.equals("Vaccination", ignoreCase = true)
+        }
+        for (summary in report.protocols) {
+            if (summary.actionNeededCount == 0) {
+                activeAlerts
+                    .filter { it.message.contains(summary.protocol.shortName, ignoreCase = true) }
+                    .forEach { repository.alertDao.markAlertDone(it.id) }
+            }
         }
     }
 
     fun logExpense(category: String, amount: Double, scope: String, targetId: String?, payee: String, notes: String?) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.logExpense(
                 ExpenseEntity(
                     category = category,
@@ -757,6 +895,13 @@ class MainViewModel(
                     notes = notes
                 )
             )
+            loadPnL()
+        }
+    }
+
+    fun deleteExpense(expenseId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.expenseDao.deleteExpenseById(expenseId)
             loadPnL()
         }
     }
@@ -1086,17 +1231,18 @@ class MainViewModel(
                 healthDao = repository.healthDao,
                 marketDao = repository.marketDao,
                 pigDao = repository.pigDao,
-                expenseDao = repository.expenseDao
+                expenseDao = repository.expenseDao,
+                endDateMs = endMs
             )
 
-            // Herd breakdown
+            // Mutually exclusive herd breakdown matching GrowthStage IDs 1..8
             val piglets = pigs.count { it.current_stage_id == 1L }
             val weaners = pigs.count { it.current_stage_id == 2L }
             val growers = pigs.count { it.current_stage_id == 3L }
-            val finishers = pigs.count { it.current_stage_id == 4L }
-            val sows = pigs.count { it.sex.equals("F", true) && it.current_stage_id >= 4L }
-            val gilts = pigs.count { it.sex.equals("F", true) && it.current_stage_id < 4L }
-            val boars = pigs.count { it.sex.equals("M", true) && it.current_stage_id >= 4L }
+            val finishers = pigs.count { it.current_stage_id == 4L || it.current_stage_id == 5L }
+            val sows = pigs.count { it.current_stage_id == 6L || (it.sex.equals("F", true) && it.current_stage_id > 8L) }
+            val boars = pigs.count { it.current_stage_id == 7L || (it.sex.equals("M", true) && it.current_stage_id >= 6L) }
+            val gilts = pigs.count { it.current_stage_id == 8L }
 
             val periodFarrowings = farrowingRecords.filter { it.farrowing_date in startMs..endMs }
             val bornAlive = periodFarrowings.sumOf { it.born_alive }
@@ -1121,9 +1267,14 @@ class MainViewModel(
             // Health & Mortality
             val periodHealthEvents = healthEvents.filter { it.date in startMs..endMs }
             val deaths = periodHealthEvents.filter { it.type.contains("Mortality", true) || it.type.contains("Death", true) }
-            val mortalityRate = if (allPigs.isNotEmpty()) (deaths.size.toDouble() / allPigs.size.toDouble()) * 100.0 else 0.0
+            val distinctDeadPigs = deaths.mapNotNull { it.pig_id }.distinct().size.coerceAtLeast(if (deaths.isEmpty()) 0 else 1)
+            val mortalityRate = if (allPigs.isNotEmpty()) (distinctDeadPigs.toDouble() / allPigs.size.toDouble()) * 100.0 else 0.0
             val totalHealthCost = periodHealthEvents.sumOf { it.cost }
-            val withdrawalActive = periodHealthEvents.count { it.withdrawal_days > 0 && (it.date + TimeUnit.DAYS.toMillis(it.withdrawal_days.toLong())) > endMs }
+            val withdrawalActive = healthEvents
+                .filter { it.withdrawal_days > 0 && (it.date + TimeUnit.DAYS.toMillis(it.withdrawal_days.toLong())) > endMs }
+                .mapNotNull { it.pig_id }
+                .distinct()
+                .size
 
             val diseaseMap = mutableMapOf<String, Int>()
             periodHealthEvents.forEach { ev ->
@@ -1135,7 +1286,7 @@ class MainViewModel(
 
             val healthSummary = HealthReportSummary(
                 totalEventsCount = periodHealthEvents.size,
-                totalDeathsCount = deaths.size,
+                totalDeathsCount = distinctDeadPigs,
                 mortalityRatePct = mortalityRate,
                 totalHealthCost = totalHealthCost,
                 activeWithdrawalCount = withdrawalActive,
@@ -1143,11 +1294,53 @@ class MainViewModel(
             )
 
             // Feed & Growth (FCR & ADG)
-            val totalFeedKg = feedingLogs.sumOf { it.quantity_kg * it.num_pigs }
-            val totalWeightGainKg = pigs.size * 15.0
-            val fcr = if (totalWeightGainKg > 0) totalFeedKg / totalWeightGainKg else 2.8
-            val daysInPeriod = maxOf(1L, TimeUnit.MILLISECONDS.toDays(endMs - startMs))
-            val adg = if (pigs.isNotEmpty() && daysInPeriod > 0) (totalWeightGainKg / (pigs.size * daysInPeriod)) else 0.45
+            // FeedingLogEntity.quantity_kg is ALREADY total kg consumed across num_pigs
+            val periodLogs = feedingLogs.filter { it.date in startMs..endMs }
+            val totalFeedKg = periodLogs.sumOf { it.quantity_kg }
+            val allWeights = repository.pigDao.getAllWeightRecordsSync()
+
+            val effectiveStartMs = if (startMs > 0L) {
+                startMs
+            } else {
+                listOfNotNull(
+                    periodLogs.minOfOrNull { it.date },
+                    allWeights.minOfOrNull { it.date },
+                    allPigs.minOfOrNull { it.birth_date }
+                ).minOrNull() ?: endMs
+            }
+            val spanDays = maxOf(1.0, (endMs - effectiveStartMs).coerceAtLeast(0L) / 86_400_000.0)
+
+            val activeAdgValues = pigs.mapNotNull { pig ->
+                val pw = allWeights.filter { it.pig_id == pig.id }.sortedByDescending { it.date }
+                when {
+                    pw.size >= 2 -> {
+                        val d = ((pw.first().date - pw.last().date) / 86_400_000.0).coerceAtLeast(1.0)
+                        (pw.first().weight_kg - pw.last().weight_kg).coerceAtLeast(0.0) / d
+                    }
+                    pw.isNotEmpty() -> {
+                        val ageDays = ((pw.first().date - pig.birth_date) / 86_400_000.0).coerceAtLeast(1.0)
+                        (pw.first().weight_kg - 1.5).coerceAtLeast(0.0) / ageDays
+                    }
+                    else -> null
+                }
+            }
+            val adg = if (activeAdgValues.isNotEmpty()) activeAdgValues.average() else 0.0
+            val totalWeightGainKg = if (pigs.isNotEmpty()) {
+                val weightGainFromLogs = pigs.sumOf { pig ->
+                    val pw = allWeights.filter { it.pig_id == pig.id && it.date in startMs..endMs }.sortedBy { it.date }
+                    when {
+                        pw.size >= 2 -> (pw.last().weight_kg - pw.first().weight_kg).coerceAtLeast(0.0)
+                        pw.size == 1 && pig.birth_date in startMs..endMs -> (pw.first().weight_kg - 1.5).coerceAtLeast(0.0)
+                        else -> 0.0
+                    }
+                }
+                when {
+                    weightGainFromLogs > 0.0 -> weightGainFromLogs
+                    adg > 0.0 -> pigs.size * adg * spanDays
+                    else -> 0.0
+                }
+            } else 0.0
+            val fcr = if (totalWeightGainKg > 0.0 && totalFeedKg > 0.0) totalFeedKg / totalWeightGainKg else 0.0
 
             val feedGrowthSummary = FeedGrowthReportSummary(
                 totalFeedConsumedKg = totalFeedKg,

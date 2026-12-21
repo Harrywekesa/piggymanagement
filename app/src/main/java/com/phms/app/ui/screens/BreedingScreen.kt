@@ -45,9 +45,11 @@ fun BreedingScreen(viewModel: MainViewModel) {
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         // ── FARROWING COUNTDOWN BANNER ────────────────────────────────────────
+        val todayMidnight = com.phms.app.domain.engine.AutoFeedingEngine.dayStartMs(now)
         val urgentPregnancies = activePregnancies
             .map { preg ->
-                val daysRemaining = ((preg.expected_farrowing_date - now) / (1000 * 60 * 60 * 24)).coerceAtLeast(0L)
+                val expectedMidnight = com.phms.app.domain.engine.AutoFeedingEngine.dayStartMs(preg.expected_farrowing_date)
+                val daysRemaining = (expectedMidnight - todayMidnight) / (1000L * 60 * 60 * 24)
                 preg to daysRemaining
             }
             .filter { (_, days) -> days <= 7 }
@@ -60,8 +62,8 @@ fun BreedingScreen(viewModel: MainViewModel) {
                 Card(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                     shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = if (days == 0L) Color(0xFF3E0000) else Color(0xFF1A0A14)),
-                    border = BorderStroke(1.5.dp, if (days == 0L) Color(0xFFFF1744) else Color(0xFFE91E8C))
+                    colors = CardDefaults.cardColors(containerColor = if (days <= 0L) Color(0xFF3E0000) else Color(0xFF1A0A14)),
+                    border = BorderStroke(1.5.dp, if (days <= 0L) Color(0xFFFF1744) else Color(0xFFE91E8C))
                 ) {
                     Row(
                         modifier = Modifier.padding(12.dp),
@@ -69,20 +71,28 @@ fun BreedingScreen(viewModel: MainViewModel) {
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(if (days == 0L) "🐣" else "🤰", fontSize = 24.sp)
+                            Text(if (days <= 0L) "🐣" else "🤰", fontSize = 24.sp)
                             Column {
                                 Text(
-                                    if (days == 0L) "🚨 $sowName — DUE NOW!" else "⏰ $sowName — farrows in $days day${if (days == 1L) "" else "s"}",
-                                    color = if (days == 0L) Color(0xFFFF5252) else Color(0xFFE91E8C),
+                                    when {
+                                        days < 0L -> "🚨 $sowName - OVERDUE (${-days}d past due)"
+                                        days == 0L -> "🚨 $sowName - DUE TODAY!"
+                                        else -> "⏰ $sowName - farrows in $days day${if (days == 1L) "" else "s"}"
+                                    },
+                                    color = if (days <= 0L) Color(0xFFFF5252) else Color(0xFFE91E8C),
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp
                                 )
                                 Text("Due: ${dateFormat.format(Date(preg.expected_farrowing_date))}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
                             }
                         }
-                        Surface(shape = RoundedCornerShape(6.dp), color = if (days == 0L) Color(0xFFD32F2F) else Color(0xFF880E4F)) {
+                        Surface(shape = RoundedCornerShape(6.dp), color = if (days <= 0L) Color(0xFFD32F2F) else Color(0xFF880E4F)) {
                             Text(
-                                if (days == 0L) "OVERDUE" else "${days}d",
+                                when {
+                                    days < 0L -> "OVERDUE"
+                                    days == 0L -> "TODAY"
+                                    else -> "${days}d"
+                                },
                                 color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
@@ -173,8 +183,9 @@ fun BreedingScreen(viewModel: MainViewModel) {
                             val totalGestationMs = 114L * 24 * 60 * 60 * 1000
                             val elapsedMs = (now - preg.insemination_date).coerceAtLeast(0L)
                             val progress = (elapsedMs.toFloat() / totalGestationMs.toFloat()).coerceIn(0f, 1f)
-                            val daysRemaining = ((preg.expected_farrowing_date - now) / (1000 * 60 * 60 * 24)).coerceAtLeast(0L)
-                            val daysIn = (elapsedMs / (1000 * 60 * 60 * 24)).coerceIn(0L, 114L)
+                            val expectedMidnight = com.phms.app.domain.engine.AutoFeedingEngine.dayStartMs(preg.expected_farrowing_date)
+                            val daysRemaining = (expectedMidnight - todayMidnight) / (1000L * 60 * 60 * 24)
+                            val daysIn = ((now - preg.insemination_date).coerceAtLeast(0L) / (1000L * 60 * 60 * 24)).coerceIn(0L, 114L)
 
                             Card(
                                 modifier = Modifier.fillMaxWidth(),
@@ -196,9 +207,13 @@ fun BreedingScreen(viewModel: MainViewModel) {
                                                 Text("Inseminated: ${dateFormat.format(Date(preg.insemination_date))}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                                             }
                                         }
-                                        Surface(shape = RoundedCornerShape(8.dp), color = if (daysRemaining <= 5) Color(0xFFD32F2F) else Color(0xFF1B5E20)) {
+                                        Surface(shape = RoundedCornerShape(8.dp), color = if (daysRemaining <= 2) Color(0xFFD32F2F) else Color(0xFF1B5E20)) {
                                             Text(
-                                                if (daysRemaining == 0L) "DUE NOW!" else "$daysRemaining days to farrow",
+                                                when {
+                                                    daysRemaining < 0L -> "OVERDUE (${-daysRemaining}d)"
+                                                    daysRemaining == 0L -> "DUE TODAY!"
+                                                    else -> "$daysRemaining days to farrow"
+                                                },
                                                 color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                             )

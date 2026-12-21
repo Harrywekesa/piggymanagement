@@ -21,6 +21,10 @@ build_output.txt
 *.png
 *.jpg
 *.jpeg
+!app/src/main/res/drawable/*.png
+!app/src/main/res/drawable/*.jpg
+!app/src/main/res/drawable/*.jpeg
+!app/src/main/res/mipmap-*/*.png
 *.db
 *.db-shm
 *.db-wal

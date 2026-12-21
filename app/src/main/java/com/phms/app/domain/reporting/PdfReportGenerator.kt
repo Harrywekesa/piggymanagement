@@ -53,11 +53,13 @@ object PdfReportGenerator {
 
         canvas.drawText("Total Sales Revenue: KSh ${String.format("%.2f", pnl.totalRevenue)}", 40f, y, textPaint)
         y += 25f
+        canvas.drawText("Pig Purchases & Transport: KSh ${String.format("%.2f", pnl.pigPurchasesCost)}", 40f, y, textPaint)
+        y += 25f
         canvas.drawText("Feed Expenses: KSh ${String.format("%.2f", pnl.feedCost)}", 40f, y, textPaint)
         y += 25f
-        canvas.drawText("Health & Vet Expenses: KSh ${String.format("%.2f", pnl.healthCost)}", 40f, y, textPaint)
+        canvas.drawText("Health & Medication Expenses: KSh ${String.format("%.2f", pnl.healthCost)}", 40f, y, textPaint)
         y += 25f
-        canvas.drawText("Labor Expenses (Est.): KSh ${String.format("%.2f", pnl.estimatedLaborCost)}", 40f, y, textPaint)
+        canvas.drawText("Labor & Other Overheads: KSh ${String.format("%.2f", pnl.overheadsCost)}", 40f, y, textPaint)
         y += 35f
 
         canvas.drawLine(40f, y, 555f, y, linePaint)

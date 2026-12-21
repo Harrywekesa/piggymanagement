@@ -26,6 +26,7 @@ import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import com.phms.app.data.local.entity.PenEntity
 import com.phms.app.data.local.entity.PigEntity
+import com.phms.app.domain.calculator.FeedCalculator
 import com.phms.app.ui.viewmodel.MainViewModel
 
 @Composable
@@ -124,8 +125,8 @@ fun PigsScreen(viewModel: MainViewModel, navController: NavController) {
                         }
                     } else {
                         items(filteredPigs) { pig ->
-                            val stage = stages.find { it.id == pig.current_stage_id }
-                            PigListCard(pig = pig, stageName = stage?.name ?: "Piglet", onClick = {
+                            val stageName = FeedCalculator.resolveStageName(pig.current_stage_id, stages) ?: "Piglet"
+                            PigListCard(pig = pig, stageName = stageName, onClick = {
                                 navController.navigate("pig_detail/${pig.id}")
                             })
                         }

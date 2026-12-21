@@ -26,6 +26,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phms.app.data.local.entity.*
+import com.phms.app.domain.calculator.FeedCalculator
 import com.phms.app.domain.engine.AutoFeedingCategoryPlan
 import com.phms.app.domain.engine.SwineFeedingGuideItem
 import com.phms.app.domain.engine.SwineFeedingKey
@@ -33,6 +34,27 @@ import com.phms.app.domain.engine.TodayFeedingStatus
 import com.phms.app.ui.viewmodel.MainViewModel
 import java.text.SimpleDateFormat
 import java.util.*
+
+fun formatKgDisplay(kg: Double): String {
+    val rounded = Math.round(kg * 100.0) / 100.0
+    return when {
+        rounded % 1.0 == 0.0 -> "${rounded.toInt()} kg"
+        (rounded * 10.0) % 1.0 == 0.0 -> String.format(Locale.US, "%.1f kg", rounded)
+        else -> String.format(Locale.US, "%.2f kg", rounded)
+    }
+}
+
+fun resolveLogUnitCost(
+    log: FeedingLogEntity,
+    mixedBatches: List<MixedBatchEntity>,
+    ingredients: List<FeedIngredientEntity>
+): Double = FeedCalculator.resolveLogUnitCost(log, mixedBatches, ingredients)
+
+fun availableUnitCostEstimate(
+    mixedBatches: List<MixedBatchEntity>,
+    ingredients: List<FeedIngredientEntity>,
+    fallbackPerKg: Double = 55.0
+): Double = FeedCalculator.availableUnitCostEstimate(mixedBatches, ingredients, fallbackPerKg)
 
 data class BatchIngredientItem(
     val name: String,
@@ -103,18 +125,21 @@ fun fuzzyMatchIngredient(recipeName: String, invList: List<FeedIngredientEntity>
     // 1. Exact match (case-insensitive)
     invList.find { it.name.trim().equals(rLower, ignoreCase = true) }?.let { return it }
 
-    // 2. High-priority agricultural synonyms / aliases mapping
+    // 2. High-priority agricultural synonyms / aliases mapping (check cotton & sunflower strictly separately)
     val keywords: List<String> = when {
+        rLower.contains("cotton") -> listOf("cotton", "cottonseed")
+        rLower.contains("sunflower") -> listOf("sunflower")
         rLower.contains("maize") || rLower.contains("corn") -> listOf("maize", "corn")
         rLower.contains("wheat") || rLower.contains("pollard") || rLower.contains("bran") -> listOf("pollard", "wheat", "bran")
         rLower.contains("soy") || rLower.contains("soya") -> listOf("soya", "soybean", "soy")
-        rLower.contains("sunflower") || rLower.contains("cotton") || rLower.contains("cake") -> listOf("sunflower", "cotton", "cake", "seedcake")
+        rLower.contains("cake") -> listOf("cake", "seedcake")
         rLower.contains("fish") || rLower.contains("omena") || rLower.contains("dagaa") -> listOf("omena", "fishmeal", "fish", "dagaa")
         rLower.contains("oil") || rLower.contains("fat") -> listOf("oil", "fat")
         rLower.contains("lime") || rLower.contains("calcium") || rLower.contains("limestone") -> listOf("lime", "limestone", "calcium")
         rLower.contains("dcp") || rLower.contains("bone") || rLower.contains("phosphorus") -> listOf("dcp", "bone")
         rLower.contains("premix") || rLower.contains("vitamin") || rLower.contains("mineral") -> listOf("premix", "mineral", "vitamin")
         rLower.contains("salt") -> listOf("salt")
+        rLower.contains("binder") || rLower.contains("toxin") -> listOf("toxin", "binder")
         else -> emptyList()
     }
 
@@ -125,11 +150,12 @@ fun fuzzyMatchIngredient(recipeName: String, invList: List<FeedIngredientEntity>
         }?.let { return it }
     }
 
-    // 3. Fallback: mutual words >= 3 chars
+    // 3. Fallback: specific non-generic tokens >= 3 chars
+    val genericTokens = setOf("meal", "cake", "feed", "animal", "whole", "ground", "pig", "source", "booster")
     val tokens = rLower.replace("/", " ").replace("-", " ").replace("(", " ").replace(")", " ")
         .split(" ")
         .map { it.trim() }
-        .filter { it.length >= 3 }
+        .filter { it.length >= 3 && it !in genericTokens }
 
     return invList.find { inv ->
         val invLower = inv.name.lowercase()
@@ -144,6 +170,7 @@ fun FeedScreen(viewModel: MainViewModel) {
     val formulas by viewModel.formulas.collectAsState()
     val feedingLogs by viewModel.feedingLogs.collectAsState()
     val pigs by viewModel.activePigs.collectAsState()
+    val allPigs by viewModel.allPigs.collectAsState()
     val pens by viewModel.pens.collectAsState()
     val stages by viewModel.stages.collectAsState()
     val todayFeedingStatus by viewModel.todayFeedingStatus.collectAsState()
@@ -164,6 +191,8 @@ fun FeedScreen(viewModel: MainViewModel) {
     var selectedBatchForAdditive by remember { mutableStateOf<com.phms.app.data.local.entity.MixedBatchEntity?>(null) }
     var showBatchDetailsDialog by remember { mutableStateOf(false) }
     var selectedBatchForDetails by remember { mutableStateOf<com.phms.app.data.local.entity.MixedBatchEntity?>(null) }
+    var showAdjustBatchDialog by remember { mutableStateOf(false) }
+    var selectedBatchForAdjust by remember { mutableStateOf<com.phms.app.data.local.entity.MixedBatchEntity?>(null) }
 
     val nowMs = remember { System.currentTimeMillis() }
     val sevenDaysAgo = remember { nowMs - 7 * 86400000L }
@@ -180,46 +209,55 @@ fun FeedScreen(viewModel: MainViewModel) {
 
     val recipes = listOf(
         FeedRecipe("Weaner/Starter", listOf(
-            Ingredient("Whole Ground Maize",   "Energy source",             600.0),
-            Ingredient("Whole Ground Wheat",   "Energy & fiber",            100.0),
-            Ingredient("Soybean Meal",          "Plant protein",             180.0),
-            Ingredient("Sunflower Cake",        "Protein & energy",          50.0),
-            Ingredient("Fishmeal/Omena",        "Animal protein & minerals",  30.0),
-            Ingredient("Vegetable Oil",         "Energy (fat)",               15.0),
-            Ingredient("Feed Lime/Limestone",   "Calcium source",              8.0),
-            Ingredient("DCP (Bone Meal)",       "Phosphorus & calcium",        7.0),
-            Ingredient("2% Pig Feed Premix",   "Vitamins & minerals",         20.0),
-            Ingredient("Stock/Animal Salt",     "Electrolytes",                5.0)
+            Ingredient("Whole Ground Maize",   "Energy source",                  590.0),
+            Ingredient("Wheat Bran / Pollard", "Energy & fibre",                 100.0),
+            Ingredient("Soybean Meal",         "Primary plant protein",          170.0),
+            Ingredient("Sunflower Cake",       "Protein & energy",                45.0),
+            Ingredient("Cotton Seedcake",      "Oilseed protein (<=3% starter)",  20.0),
+            Ingredient("Fishmeal/Omena",       "Animal protein & lysine",         30.0),
+            Ingredient("Vegetable Oil",        "Energy (fat)",                    10.0),
+            Ingredient("Feed Lime/Limestone",  "Calcium source",                   8.0),
+            Ingredient("DCP (Bone Meal)",      "Phosphorus & calcium",             5.0),
+            Ingredient("2% Pig Feed Premix",  "Vitamins & minerals",             20.0),
+            Ingredient("Stock/Animal Salt",    "Electrolytes",                     2.0)
         )),
         FeedRecipe("Grower", listOf(
-            Ingredient("Whole Ground Maize",   "Energy source",             670.0),
-            Ingredient("Whole Ground Wheat",   "Energy & fiber",            100.0),
-            Ingredient("Soybean Meal",          "Plant protein",             120.0),
-            Ingredient("Sunflower Cake",        "Protein & energy",          70.0),
-            Ingredient("Fishmeal/Omena",        "Animal protein & minerals",  10.0),
-            Ingredient("Vegetable Oil",         "Energy (fat)",                2.0),
-            Ingredient("Feed Lime/Limestone",   "Calcium source",              3.0),
-            Ingredient("DCP (Bone Meal)",       "Phosphorus & calcium",        2.0),
-            Ingredient("2% Pig Feed Premix",   "Vitamins & minerals",         20.0),
-            Ingredient("Stock/Animal Salt",     "Electrolytes",                1.0)
+            Ingredient("Whole Ground Maize",   "Energy source",                  650.0),
+            Ingredient("Wheat Bran / Pollard", "Energy & fibre",                 100.0),
+            Ingredient("Soybean Meal",         "Primary plant protein",          110.0),
+            Ingredient("Sunflower Cake",       "Protein & energy",                50.0),
+            Ingredient("Cotton Seedcake",      "Economical protein (4-7% safe)",  50.0),
+            Ingredient("Fishmeal/Omena",       "Animal protein & lysine",         10.0),
+            Ingredient("Vegetable Oil",        "Energy (fat)",                     2.0),
+            Ingredient("Feed Lime/Limestone",  "Calcium source",                   5.0),
+            Ingredient("DCP (Bone Meal)",      "Phosphorus & calcium",             2.0),
+            Ingredient("2% Pig Feed Premix",  "Vitamins & minerals",             20.0),
+            Ingredient("Stock/Animal Salt",    "Electrolytes",                     1.0)
         )),
         FeedRecipe("Finisher", listOf(
-            Ingredient("Whole Ground Maize",   "Energy source",             710.0),
-            Ingredient("Whole Ground Wheat",   "Energy & fiber",            100.0),
-            Ingredient("Soybean Meal",          "Plant protein",              80.0),
-            Ingredient("Sunflower Cake",        "Protein & energy",          70.0),
-            Ingredient("Fishmeal/Omena",        "Animal protein & minerals",  10.0),
-            Ingredient("Vegetable Oil",         "Energy (fat)",                2.0),
-            Ingredient("Feed Lime/Limestone",   "Calcium source",              3.0),
-            Ingredient("DCP (Bone Meal)",       "Phosphorus & calcium",        2.0),
-            Ingredient("2% Pig Feed Premix",   "Vitamins & minerals",         20.0),
-            Ingredient("Stock/Animal Salt",     "Electrolytes",                1.0)
+            Ingredient("Whole Ground Maize",   "Energy source",                  690.0),
+            Ingredient("Wheat Bran / Pollard", "Energy & fibre",                 100.0),
+            Ingredient("Soybean Meal",         "Primary plant protein",           70.0),
+            Ingredient("Cotton Seedcake",      "Economical protein (5-8% safe)",  60.0),
+            Ingredient("Sunflower Cake",       "Protein & energy",                40.0),
+            Ingredient("Fishmeal/Omena",       "Animal protein (<=1%)",           10.0),
+            Ingredient("Vegetable Oil",        "Energy (fat)",                     2.0),
+            Ingredient("Feed Lime/Limestone",  "Calcium source",                   5.0),
+            Ingredient("DCP (Bone Meal)",      "Phosphorus & calcium",             2.0),
+            Ingredient("2% Pig Feed Premix",  "Vitamins & minerals",             20.0),
+            Ingredient("Stock/Animal Salt",    "Electrolytes",                     1.0)
         ))
     )
 
-    val currentRecipe = recipes.find { it.name == selectedPreset } ?: recipes[0]
-    val batchKg = batchWeightKgStr.toDoubleOrNull() ?: 1000.0
-    val baseTotal = currentRecipe.ingredients.sumOf { it.kgPerTonne }
+    val customFormulaMap = remember { mutableStateMapOf<String, List<Ingredient>>() }
+    var isEditingFormula by remember { mutableStateOf(false) }
+    var showAddFormulaIngDialog by remember { mutableStateOf(false) }
+
+    val defaultRecipe = recipes.find { it.name == selectedPreset } ?: recipes[0]
+    val activeRecipeIngredients = customFormulaMap[selectedPreset] ?: defaultRecipe.ingredients
+    val currentRecipe = FeedRecipe(selectedPreset, activeRecipeIngredients)
+    val batchKg = (batchWeightKgStr.toDoubleOrNull() ?: 1000.0).coerceAtLeast(0.0)
+    val baseTotal = currentRecipe.ingredients.sumOf { it.kgPerTonne }.coerceAtLeast(0.01)
     val dateFormat = SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault())
     val dayKeyFormat = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
     val todayKey = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
@@ -264,9 +302,9 @@ fun FeedScreen(viewModel: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val hasMixedReady = availableMixedBatches.any { it.remaining_kg > 0 }
+                    val hasMixedReady = availableMixedBatches.any { it.remaining_kg > 0.01 }
                     if (hasMixedReady) {
-                        Text("${String.format(Locale.US, "%.0f", availableMixedBatches.sumOf { it.remaining_kg })} kg ready", color = Color(0xFF81C784), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text("${String.format(Locale.US, "%.0f", availableMixedBatches.filter { it.remaining_kg > 0.01 }.sumOf { it.remaining_kg })} kg ready", color = Color(0xFF81C784), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     } else {
                         Text("${ingredients.count { it.stock_kg <= it.reorder_level }} low stock", color = Color(0xFFFF5252), fontSize = 12.sp, maxLines = 1)
                     }
@@ -312,7 +350,7 @@ fun FeedScreen(viewModel: MainViewModel) {
                 Spacer(Modifier.height(12.dp))
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     // All-ingredients-mixed banner
-                    if (mixedBatches.any { it.remaining_kg > 0 } && ingredients.isNotEmpty() && ingredients.all { it.stock_kg <= 0.0 }) {
+                    if (mixedBatches.any { it.remaining_kg > 0.01 } && ingredients.isNotEmpty() && ingredients.all { it.stock_kg <= 0.01 }) {
                         item {
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
@@ -324,13 +362,13 @@ fun FeedScreen(viewModel: MainViewModel) {
                                     Text("🥣", fontSize = 20.sp)
                                     Column {
                                         Text("All ingredients mixed into batch", fontWeight = FontWeight.Bold, color = Color(0xFF90CAF9), fontSize = 13.sp)
-                                        Text("Your ingredient stocks are at 0  -  they've been combined into ${mixedBatches.count { it.remaining_kg > 0 }} batch(es) below. Use Log Feeding > Mix Batch to feed from them.", color = Color(0xFFBBDEFB), fontSize = 11.sp, lineHeight = 15.sp)
+                                        Text("Your ingredient stocks are at 0  -  they've been combined into ${mixedBatches.count { it.remaining_kg > 0.01 }} batch(es) below. Use Log Feeding > Mix Batch to feed from them.", color = Color(0xFFBBDEFB), fontSize = 11.sp, lineHeight = 15.sp)
                                     }
                                 }
                             }
                         }
                     }
-                    items(ingredients, key = { it.id }) { ing ->
+                    items(ingredients, key = { "ing_${it.id}" }) { ing ->
                         val isLow = ing.stock_kg <= ing.reorder_level
                         val fillFraction = if (ing.reorder_level > 0) (ing.stock_kg / (ing.reorder_level * 2.5)).coerceIn(0.0, 1.0).toFloat() else 1f
                         val isZero = ing.stock_kg <= 0.01
@@ -488,7 +526,7 @@ fun FeedScreen(viewModel: MainViewModel) {
                                 Text("Mixed Batches Ready to Feed", color = Color(0xFF4CAF50), fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                 if (mixedBatches.isNotEmpty()) {
                                     Surface(shape = RoundedCornerShape(8.dp), color = Color(0xFF1B5E20)) {
-                                        Text("${mixedBatches.count { it.remaining_kg > 0 }} available", color = Color(0xFF81C784), fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                        Text("${mixedBatches.count { it.remaining_kg > 0.01 }} available", color = Color(0xFF81C784), fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
                                     }
                                 }
                             }
@@ -531,7 +569,7 @@ fun FeedScreen(viewModel: MainViewModel) {
                             }
                         }
                     } else {
-                        items(mixedBatches, key = { it.id }) { batch ->
+                        items(mixedBatches, key = { "batch_${it.id}" }) { batch ->
                             val pct = if (batch.total_kg > 0) (batch.remaining_kg / batch.total_kg).toFloat().coerceIn(0f, 1f) else 0f
                             val isEmpty = batch.remaining_kg <= 0.01
                             val sdf = remember { java.text.SimpleDateFormat("d MMM", java.util.Locale.getDefault()) }
@@ -644,7 +682,13 @@ fun FeedScreen(viewModel: MainViewModel) {
 
                                     // 2. MIDDLE ROW: Burn rate badge & Notes
                                     val batchLogs7d = remember(recentLogs, batch.id) { recentLogs.filter { it.mixed_batch_id == batch.id } }
-                                    val batchBurnRateKg = remember(batchLogs7d) { batchLogs7d.sumOf { it.quantity_kg } / 7.0 }
+                                    val burnWindowDays = remember(batch.created_date, nowMs, batchLogs7d) {
+                                        val earliestLogMs = batchLogs7d.minOfOrNull { it.date } ?: batch.created_date
+                                        val spanOriginMs = minOf(batch.created_date, earliestLogMs)
+                                        val daysSince = ((nowMs - spanOriginMs).coerceAtLeast(0L) / 86400000.0)
+                                        maxOf(1.0, kotlin.math.ceil(daysSince)).coerceAtMost(7.0)
+                                    }
+                                    val batchBurnRateKg = remember(batchLogs7d, burnWindowDays) { batchLogs7d.sumOf { it.quantity_kg } / burnWindowDays }
                                     val batchDaysRemaining = if (batchBurnRateKg > 0.05 && batch.remaining_kg > 0.0) batch.remaining_kg / batchBurnRateKg else null
 
                                     if (batchDaysRemaining != null || !batch.notes.isNullOrBlank()) {
@@ -825,8 +869,53 @@ fun FeedScreen(viewModel: MainViewModel) {
                         ) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("${selectedPreset}  -  ${batchKg.toInt()} kg Batch", color = Color(0xFF81C784), fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                    Text("Scaled from 1-tonne base formula", color = Color(0xFF8B949E), fontSize = 11.sp)
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("${selectedPreset} - ${batchKg.toInt()} kg Batch", color = Color(0xFF81C784), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                            Text(
+                                                if (customFormulaMap.containsKey(selectedPreset)) "Custom formulation (${String.format(Locale.US, "%.1f", baseTotal / 10.0)}% total)"
+                                                else "Balanced 1,000 kg standard (Cotton Seedcake included)",
+                                                color = Color(0xFF8B949E),
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            OutlinedButton(
+                                                onClick = { isEditingFormula = !isEditingFormula },
+                                                border = BorderStroke(1.dp, if (isEditingFormula) Color(0xFFFFB74D) else Color(0xFF4CAF50)),
+                                                shape = RoundedCornerShape(8.dp),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                modifier = Modifier.height(30.dp)
+                                            ) {
+                                                Icon(
+                                                    if (isEditingFormula) Icons.Default.Check else Icons.Default.Edit,
+                                                    contentDescription = null,
+                                                    tint = if (isEditingFormula) Color(0xFFFFB74D) else Color(0xFF81C784),
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(
+                                                    if (isEditingFormula) "Done" else "Customize %",
+                                                    color = if (isEditingFormula) Color(0xFFFFB74D) else Color(0xFF81C784),
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                            if (customFormulaMap.containsKey(selectedPreset)) {
+                                                TextButton(
+                                                    onClick = { customFormulaMap.remove(selectedPreset) },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                                    modifier = Modifier.height(30.dp)
+                                                ) {
+                                                    Text("Reset", color = Color(0xFF90CAF9), fontSize = 11.sp)
+                                                }
+                                            }
+                                        }
+                                    }
                                     Row(
                                         Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -855,7 +944,109 @@ fun FeedScreen(viewModel: MainViewModel) {
                                 currentRecipe.ingredients.forEachIndexed { idx, ingredient ->
                                     val scaledKg = (ingredient.kgPerTonne / baseTotal) * batchKg
                                     val pct = (ingredient.kgPerTonne / baseTotal) * 100.0
-                                    UneditableRationListItem(ingredient.name, ingredient.role, pct, scaledKg, formulaDisplayUnit)
+                                    if (isEditingFormula) {
+                                        val rawPct = ingredient.kgPerTonne / 10.0
+                                        var pctText by remember(selectedPreset, idx, ingredient.name, customFormulaMap[selectedPreset]) {
+                                            mutableStateOf(if (rawPct % 1.0 == 0.0) rawPct.toInt().toString() else String.format(Locale.US, "%.1f", rawPct))
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = Color(0xFF162316),
+                                            border = BorderStroke(1.dp, Color(0xFF2E7D32)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(ingredient.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                                                    Text("${ingredient.role} • ${String.format(Locale.US, "%.2f", scaledKg)} kg", color = Color(0xFF8B949E), fontSize = 10.5.sp)
+                                                }
+                                                OutlinedTextField(
+                                                    value = pctText,
+                                                    onValueChange = { txt ->
+                                                        val filtered = txt.filter { it.isDigit() || it == '.' }
+                                                        pctText = filtered
+                                                        val newPct = filtered.toDoubleOrNull()
+                                                        if (newPct != null && newPct >= 0.0) {
+                                                            val listCopy = activeRecipeIngredients.toMutableList()
+                                                            listCopy[idx] = ingredient.copy(kgPerTonne = newPct * 10.0)
+                                                            customFormulaMap[selectedPreset] = listCopy
+                                                        }
+                                                    },
+                                                    label = { Text("%", fontSize = 9.sp) },
+                                                    singleLine = true,
+                                                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal),
+                                                    modifier = Modifier.width(74.dp),
+                                                    colors = OutlinedTextFieldDefaults.colors(
+                                                        focusedTextColor = Color.White,
+                                                        unfocusedTextColor = Color.White,
+                                                        focusedBorderColor = Color(0xFF4CAF50),
+                                                        unfocusedBorderColor = Color(0xFF2E7D32)
+                                                    )
+                                                )
+                                                IconButton(
+                                                    onClick = {
+                                                        if (activeRecipeIngredients.size > 1) {
+                                                            val listCopy = activeRecipeIngredients.toMutableList()
+                                                            listCopy.removeAt(idx)
+                                                            customFormulaMap[selectedPreset] = listCopy
+                                                        }
+                                                    },
+                                                    modifier = Modifier.size(28.dp)
+                                                ) {
+                                                    Icon(Icons.Default.Close, contentDescription = "Remove", tint = Color(0xFFE57373), modifier = Modifier.size(16.dp))
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        UneditableRationListItem(ingredient.name, ingredient.role, pct, scaledKg, formulaDisplayUnit)
+                                    }
+                                }
+
+                                if (isEditingFormula) {
+                                    val totalPct = baseTotal / 10.0
+                                    val isBalanced = kotlin.math.abs(totalPct - 100.0) <= 0.1
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "Sum: ${String.format(Locale.US, "%.1f", totalPct)}%" + if (!isBalanced) " (will normalize on mix)" else " ✓",
+                                            color = if (isBalanced) Color(0xFF81C784) else Color(0xFFFFB74D),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            if (!isBalanced && baseTotal > 0.0) {
+                                                TextButton(
+                                                    onClick = {
+                                                        val normalized = activeRecipeIngredients.map { ing ->
+                                                            val pctNorm = (ing.kgPerTonne / baseTotal) * 1000.0
+                                                            ing.copy(kgPerTonne = Math.round(pctNorm * 10.0) / 10.0)
+                                                        }
+                                                        customFormulaMap[selectedPreset] = normalized
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text("Scale to 100%", color = Color(0xFFFFB74D), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                                }
+                                            }
+                                            OutlinedButton(
+                                                onClick = { showAddFormulaIngDialog = true },
+                                                border = BorderStroke(1.dp, Color(0xFF4CAF50)),
+                                                shape = RoundedCornerShape(8.dp),
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                            ) {
+                                                Icon(Icons.Default.Add, null, tint = Color(0xFF81C784), modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Add Ingredient", color = Color(0xFF81C784), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    }
                                 }
 
                                 HorizontalDivider(color = Color(0xFF2E7D32))
@@ -1151,15 +1342,32 @@ fun FeedScreen(viewModel: MainViewModel) {
                                     // Per-category breakdown
                                     if (status.plans.isNotEmpty()) {
                                         Spacer(Modifier.height(10.dp))
-                                        Text(
-                                            "Today's Feeding Plan",
-                                            color = Color(0xFF8B949E),
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
+                                        val plannedDailyCost = status.plans.sumOf { it.totalFeedKg * it.unitCostPerKg }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                "Today's Feeding Plan (${formatKgDisplay(status.plannedTotalKg)})",
+                                                color = Color(0xFF8B949E),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            if (plannedDailyCost > 0.0) {
+                                                Text(
+                                                    "~KSh ${String.format(Locale.US, "%,.0f", plannedDailyCost)}/day",
+                                                    color = Color(0xFFFFD54F),
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
                                         Spacer(Modifier.height(4.dp))
                                         status.plans.forEach { plan ->
-                                            val ingName = plan.matchedIngredient?.name
+                                            val sourceLabel = plan.matchedMixedBatch?.let { "${it.name} (Batch)" }
+                                                ?: plan.matchedIngredient?.name
+                                            val estCatCost = plan.totalFeedKg * plan.unitCostPerKg
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -1171,7 +1379,7 @@ fun FeedScreen(viewModel: MainViewModel) {
                                                     Modifier
                                                         .size(8.dp)
                                                         .clip(CircleShape)
-                                                        .background(Color(0xFF4CAF50))
+                                                        .background(if (plan.willDeductStock) Color(0xFF4CAF50) else Color(0xFFFFB74D))
                                                 )
                                                 Spacer(Modifier.width(8.dp))
                                                 Column(modifier = Modifier.weight(1f)) {
@@ -1182,26 +1390,33 @@ fun FeedScreen(viewModel: MainViewModel) {
                                                         fontWeight = FontWeight.Medium
                                                     )
                                                     Text(
-                                                        "${plan.pigCount} pigs × ${String.format("%.2f", plan.rationPerPigKg)} kg",
+                                                        "${plan.pigCount} pigs × ${String.format(Locale.US, "%.2f", plan.rationPerPigKg)} kg",
                                                         color = Color(0xFF8B949E),
                                                         fontSize = 10.sp
                                                     )
-                                                    if (ingName != null) {
+                                                    Text(
+                                                        if (sourceLabel != null) "Feed: $sourceLabel" else "Feed: Unstocked (${plan.recommendedFeedType})",
+                                                        color = if (sourceLabel != null) Color(0xFF56CCF2) else Color(0xFFFFB74D),
+                                                        fontSize = 10.sp
+                                                    )
+                                                }
+                                                Column(horizontalAlignment = Alignment.End) {
+                                                    Text(
+                                                        formatKgDisplay(plan.totalFeedKg),
+                                                        color = Color(0xFF4CAF50),
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 13.sp
+                                                    )
+                                                    if (estCatCost > 0.0) {
                                                         Text(
-                                                            "Feed: $ingName",
-                                                            color = Color(0xFF56CCF2),
+                                                            "KSh ${String.format(Locale.US, "%,.0f", estCatCost)}",
+                                                            color = Color(0xFFFFD54F),
                                                             fontSize = 10.sp
                                                         )
                                                     }
                                                 }
-                                                Text(
-                                                    "${String.format("%.1f", plan.totalFeedKg)} kg",
-                                                    color = Color(0xFF4CAF50),
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 13.sp
-                                                )
                                             }
-                                            Divider(color = Color(0xFF21262D), thickness = 0.5.dp)
+                                            HorizontalDivider(color = Color(0xFF21262D), thickness = 0.5.dp)
                                         }
                                     }
                                 }
@@ -1231,7 +1446,61 @@ fun FeedScreen(viewModel: MainViewModel) {
 
                                 Spacer(Modifier.height(6.dp))
 
-                                // Log Past Days button
+                                // Log Past Days button & unlinked backlog repair
+                                val earliestBatchDayStart = remember(availableMixedBatches) {
+                                    availableMixedBatches
+                                        .filter { it.remaining_kg > 0.01 }
+                                        .minOfOrNull { com.phms.app.domain.engine.AutoFeedingEngine.dayStartMs(it.created_date) }
+                                }
+                                val unlinkedBacklogDaysCount = remember(feedingLogs, earliestBatchDayStart) {
+                                    feedingLogs.filter {
+                                        (it.feeding_time.equals("Daily Ration", true) || it.notes?.contains("Automated daily ration", true) == true) &&
+                                        it.mixed_batch_id == null &&
+                                        it.ingredient_id == null &&
+                                        it.deducted_kg == null &&
+                                        (earliestBatchDayStart == null || com.phms.app.domain.engine.AutoFeedingEngine.dayStartMs(it.date) >= earliestBatchDayStart)
+                                    }.map { dayKeyFormat.format(Date(it.date)) }.distinct().size
+                                }
+                                val hasAvailableStock = availableMixedBatches.any { it.remaining_kg > 0.01 } ||
+                                    ingredients.any { it.stock_kg > 0.01 && !com.phms.app.domain.engine.AutoFeedingEngine.isMicroAdditiveIngredient(it) }
+                                if (unlinkedBacklogDaysCount > 0 && hasAvailableStock) {
+                                    Spacer(Modifier.height(6.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = Color(0xFF3E2723),
+                                        border = BorderStroke(1.dp, Color(0xFFFFB74D)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(
+                                                "$unlinkedBacklogDaysCount past auto-logged day(s) were not linked/deducted from stock.",
+                                                color = Color(0xFFFFCC80),
+                                                fontSize = 11.sp
+                                            )
+                                            Button(
+                                                onClick = {
+                                                    viewModel.resyncUnlinkedDailyLogs { fixed ->
+                                                        Toast.makeText(
+                                                            context,
+                                                            "Updated & deducted stock for $fixed day(s)!",
+                                                            Toast.LENGTH_LONG
+                                                        ).show()
+                                                    }
+                                                },
+                                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100)),
+                                                shape = RoundedCornerShape(8.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Deduct Stock & Fix Costs ($unlinkedBacklogDaysCount days)", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Spacer(Modifier.height(6.dp))
+
                                 var showBacklogPicker by remember { mutableStateOf(false) }
                                 OutlinedButton(
                                     onClick = { showBacklogPicker = !showBacklogPicker },
@@ -1261,27 +1530,42 @@ fun FeedScreen(viewModel: MainViewModel) {
                                     }
                                     val pastDays = remember {
                                         (1..30).map { daysAgo ->
-                                            today - daysAgo * 24 * 60 * 60 * 1000L
+                                            java.util.Calendar.getInstance().apply {
+                                                timeInMillis = today
+                                                add(java.util.Calendar.DAY_OF_YEAR, -daysAgo)
+                                            }.timeInMillis
                                         }
                                     }
                                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text("Select a missed day to back-log:", color = Color(0xFF8B949E), fontSize = 11.sp)
+                                        Text("Select a missed day to back-log (deducts from batch/stock):", color = Color(0xFF8B949E), fontSize = 11.sp)
                                         pastDays.forEach { dayMs ->
-                                            // Check if this day already has logs in feedingLogs
-                                            val dayEnd = dayMs + 24 * 60 * 60 * 1000L
-                                            val alreadyLogged = feedingLogs.any { log ->
-                                                log.date >= dayMs && log.date < dayEnd && log.feeding_time == "Daily Ration"
+                                            val dayEnd = java.util.Calendar.getInstance().apply {
+                                                timeInMillis = dayMs
+                                                add(java.util.Calendar.DAY_OF_YEAR, 1)
+                                            }.timeInMillis
+                                            val dayAutoLogs = feedingLogs.filter { log ->
+                                                log.date >= dayMs && log.date < dayEnd &&
+                                                (log.feeding_time.equals("Daily Ration", true) || log.notes?.contains("Automated daily ration", true) == true)
                                             }
+                                            val alreadyLogged = dayAutoLogs.isNotEmpty()
+                                            val hasUnlinked = dayAutoLogs.any { it.mixed_batch_id == null && it.ingredient_id == null }
+                                            val dayKg = dayAutoLogs.sumOf { it.quantity_kg }
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(6.dp))
-                                                    .background(if (alreadyLogged) Color(0xFF1B3A1B) else Color(0xFF21262D))
+                                                    .background(
+                                                        when {
+                                                            alreadyLogged && hasUnlinked -> Color(0xFF3E2723)
+                                                            alreadyLogged -> Color(0xFF1B3A1B)
+                                                            else -> Color(0xFF21262D)
+                                                        }
+                                                    )
                                                     .clickable {
                                                         viewModel.triggerBacklogFeeding(dayMs)
                                                         Toast.makeText(
                                                             context,
-                                                            "${backlogDateFormat.format(java.util.Date(dayMs))} feeding logged!",
+                                                            "${backlogDateFormat.format(java.util.Date(dayMs))} feeding logged & stock deducted!",
                                                             android.widget.Toast.LENGTH_SHORT
                                                         ).show()
                                                     }
@@ -1294,9 +1578,13 @@ fun FeedScreen(viewModel: MainViewModel) {
                                                     fontSize = 12.sp,
                                                     modifier = Modifier.weight(1f)
                                                 )
-                                                if (alreadyLogged) {
+                                                if (alreadyLogged && hasUnlinked) {
+                                                    Surface(shape = RoundedCornerShape(4.dp), color = Color(0xFFE65100)) {
+                                                        Text("Unlinked - Tap to Deduct", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
+                                                    }
+                                                } else if (alreadyLogged) {
                                                     Surface(shape = RoundedCornerShape(4.dp), color = Color(0xFF1B5E20)) {
-                                                        Text("✓ Logged", color = Color(0xFF81C784), fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
+                                                        Text("✓ Logged (${formatKgDisplay(dayKg)})", color = Color(0xFF81C784), fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
                                                     }
                                                 } else {
                                                     Icon(Icons.Default.Add, contentDescription = null, tint = Color(0xFF4CAF50), modifier = Modifier.size(16.dp))
@@ -1360,10 +1648,7 @@ fun FeedScreen(viewModel: MainViewModel) {
                             }
                             val totalDayKg = dayLogs.sumOf { it.quantity_kg }
                             val totalDayCost = dayLogs.sumOf { log ->
-                                val mb = mixedBatches.find { it.id == log.mixed_batch_id }
-                                val ing = ingredients.find { it.id == log.ingredient_id }
-                                val unitCost = mb?.cost_per_kg ?: ing?.cost_per_kg ?: 0.0
-                                log.quantity_kg * unitCost
+                                log.quantity_kg * resolveLogUnitCost(log, mixedBatches, ingredients)
                             }
 
                             item(key = "day_header_$dayKey") {
@@ -1384,12 +1669,11 @@ fun FeedScreen(viewModel: MainViewModel) {
                                         }
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             Surface(shape = RoundedCornerShape(4.dp), color = Color(0xFF1B5E20)) {
-                                                val kgStr = if (totalDayKg % 1.0 == 0.0) "${totalDayKg.toInt()} kg" else String.format(Locale.US, "%.1f kg", totalDayKg)
-                                                Text(kgStr, color = Color(0xFF81C784), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                                Text(formatKgDisplay(totalDayKg), color = Color(0xFF81C784), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
                                             }
-                                            if (totalDayCost > 0) {
+                                            if (totalDayCost > 0.0) {
                                                 Surface(shape = RoundedCornerShape(4.dp), color = Color(0xFF2E2415)) {
-                                                    Text("KSh ${totalDayCost.toInt()}", color = Color(0xFFFFB74D), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                                    Text("KSh ${String.format(Locale.US, "%,.0f", totalDayCost)}", color = Color(0xFFFFB74D), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
                                                 }
                                             }
                                         }
@@ -1431,7 +1715,7 @@ fun FeedScreen(viewModel: MainViewModel) {
                                     }
                                     val targetTitle = when (log.target_scope) {
                                         "Single Pig" -> {
-                                            val pig = pigs.find { it.id == log.pig_id }
+                                            val pig = allPigs.find { it.id == log.pig_id }
                                             "Pig #${pig?.tag_number ?: log.pig_id ?: "N/A"}"
                                         }
                                         "Pen" -> {
@@ -1442,6 +1726,10 @@ fun FeedScreen(viewModel: MainViewModel) {
                                         else -> "Full Herd (${log.num_pigs} pigs)"
                                     }
                                     val feedTitle = mixedBatch?.name ?: ing?.name ?: log.feed_type
+                                    val unitCost = resolveLogUnitCost(log, mixedBatches, ingredients)
+                                    val totalCost = log.quantity_kg * unitCost
+                                    val perPigKg = if (log.num_pigs > 0) log.quantity_kg / log.num_pigs else log.quantity_kg
+                                    val perPigCost = if (log.num_pigs > 0) totalCost / log.num_pigs else totalCost
 
                                     Card(
                                         modifier = Modifier.fillMaxWidth(),
@@ -1483,22 +1771,29 @@ fun FeedScreen(viewModel: MainViewModel) {
                                                         }
                                                     }
                                                     Text("${log.feeding_time} • $targetTitle • ${log.num_pigs} pig(s)", color = Color(0xFF8B949E), fontSize = 12.sp)
-                                                    Text(timeFormat.format(Date(log.date)), color = Color(0xFF6E7681), fontSize = 11.sp)
+                                                    val perPigDetail = if (log.num_pigs > 1) {
+                                                        " • ${formatKgDisplay(perPigKg)}/pig" + if (perPigCost > 0.0) " (KSh ${String.format(Locale.US, "%,.0f", perPigCost)}/pig)" else ""
+                                                    } else ""
+                                                    Text("${timeFormat.format(Date(log.date))}$perPigDetail", color = Color(0xFF6E7681), fontSize = 11.sp)
                                                 }
                                                 Spacer(Modifier.width(8.dp))
                                                 Column(horizontalAlignment = Alignment.End) {
-                                                    val qtyFormatted = if (log.quantity_kg % 1.0 == 0.0) {
-                                                        "${log.quantity_kg.toInt()} kg"
-                                                    } else {
-                                                        String.format(Locale.US, "%.1f kg", log.quantity_kg)
-                                                    }
-                                                    Text(qtyFormatted, color = Color(0xFF4CAF50), fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                                    val unitCost = mixedBatch?.cost_per_kg ?: ing?.cost_per_kg ?: 0.0
-                                                    val cost = log.quantity_kg * unitCost
-                                                    if (cost > 0) {
-                                                        Text("KSh ${cost.toInt()}", color = Color(0xFF81C784), fontSize = 11.sp)
+                                                    Text(formatKgDisplay(log.quantity_kg), color = Color(0xFF4CAF50), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                                    if (totalCost > 0.0) {
+                                                        Text("KSh ${String.format(Locale.US, "%,.0f", totalCost)}", color = Color(0xFFFFD54F), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                                        Text("@ KSh ${String.format(Locale.US, "%.1f", unitCost)}/kg", color = Color(0xFF8B949E), fontSize = 9.5.sp)
+                                                    } else if (log.mixed_batch_id == null && log.ingredient_id == null) {
+                                                        Text("Unlinked / No price", color = Color(0xFFFFB74D), fontSize = 9.5.sp)
                                                     }
                                                 }
+                                            }
+                                            if (log.deducted_kg != null && log.deducted_kg >= 0.0 && (log.mixed_batch_id != null || log.ingredient_id != null) && log.deducted_kg < log.quantity_kg - 0.05) {
+                                                Spacer(Modifier.height(4.dp))
+                                                Text(
+                                                    "Stock deducted: ${formatKgDisplay(log.deducted_kg)} (stock ran out before full amount)",
+                                                    color = Color(0xFFFFB74D),
+                                                    fontSize = 10.sp
+                                                )
                                             }
                                             if (!log.notes.isNullOrBlank()) {
                                                 Spacer(Modifier.height(6.dp))
@@ -1955,7 +2250,12 @@ fun FeedScreen(viewModel: MainViewModel) {
         val newTotalKg = batch.total_kg + addedKg
         val newRemainingKg = batch.remaining_kg + addedKg
         val newTotalCost = batch.total_cost + effectiveCost
-        val newCostPerKg = if (newTotalKg > 0) newTotalCost / newTotalKg else batch.cost_per_kg
+        val newCostPerKg = when {
+            batch.remaining_kg > 0.0 && newRemainingKg > 0.0 -> ((batch.remaining_kg * batch.cost_per_kg) + effectiveCost) / newRemainingKg
+            addedKg > 0.0 && newRemainingKg > 0.0 -> effectiveCost / newRemainingKg
+            newTotalKg > 0.0 -> newTotalCost / newTotalKg
+            else -> batch.cost_per_kg
+        }
 
         AlertDialog(
             onDismissRequest = { showAddBatchAdditiveDialog = false },
@@ -2124,7 +2424,8 @@ fun FeedScreen(viewModel: MainViewModel) {
 
     // ── BATCH INGREDIENT COMPOSITION & DETAILS DIALOG ──────────────────────────
     if (showBatchDetailsDialog && selectedBatchForDetails != null) {
-        val batch = selectedBatchForDetails!!
+        val batch = mixedBatches.find { it.id == selectedBatchForDetails!!.id } ?: selectedBatchForDetails!!
+        val isBatchDepleted = batch.remaining_kg <= 0.01
         val parsedIngredients = remember(batch) { parseBatchIngredients(batch) }
         val skippedIngredients = remember(batch) { parseSkippedIngredients(batch) }
         val sdfLong = remember { SimpleDateFormat("d MMMM yyyy", Locale.getDefault()) }
@@ -2175,8 +2476,17 @@ fun FeedScreen(viewModel: MainViewModel) {
                                     Text("${String.format(Locale.US, "%.1f", batch.total_kg)} kg", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                 }
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text("Remaining", color = Color(0xFF8B949E), fontSize = 10.5.sp)
-                                    Text("${String.format(Locale.US, "%.1f", batch.remaining_kg)} kg", color = Color(0xFF81C784), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text(
+                                        if (isBatchDepleted) "Depleted" else "Remaining",
+                                        color = if (isBatchDepleted) Color(0xFFEF5350) else Color(0xFF8B949E),
+                                        fontSize = 10.5.sp
+                                    )
+                                    Text(
+                                        "${String.format(Locale.US, "%.1f", batch.remaining_kg)} kg",
+                                        color = if (isBatchDepleted) Color(0xFFEF5350) else Color(0xFF81C784),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    )
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
                                     Text("Cost / kg", color = Color(0xFF8B949E), fontSize = 10.5.sp)
@@ -2184,11 +2494,11 @@ fun FeedScreen(viewModel: MainViewModel) {
                                 }
                             }
 
-                            val pctRemain = if (batch.total_kg > 0) (batch.remaining_kg / batch.total_kg).toFloat().coerceIn(0f, 1f) else 0f
+                            val pctRemain = if (!isBatchDepleted && batch.total_kg > 0) (batch.remaining_kg / batch.total_kg).toFloat().coerceIn(0f, 1f) else 0f
                             LinearProgressIndicator(
                                 progress = { pctRemain },
                                 modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
-                                color = Color(0xFF4CAF50),
+                                color = if (isBatchDepleted) Color(0xFFEF5350) else Color(0xFF4CAF50),
                                 trackColor = Color(0xFF21262D)
                             )
 
@@ -2254,18 +2564,25 @@ fun FeedScreen(viewModel: MainViewModel) {
                                                 }
                                             }
                                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                Text("${String.format(Locale.US, "%.1f", ingItem.kg)} kg", color = Color(0xFF81C784), fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                                                Text("(${String.format(Locale.US, "%.1f", ingItem.percentage)}%)", color = Color(0xFF8B949E), fontSize = 11.sp)
+                                                Text(
+                                                    "${String.format(Locale.US, "%.1f", ingItem.kg)} kg",
+                                                    color = if (isBatchDepleted) Color(0xFFC9D1D9) else Color(0xFF81C784),
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 12.5.sp
+                                                )
+                                                Text("(${String.format(Locale.US, "%.1f", ingItem.percentage)}% mix)", color = Color(0xFF8B949E), fontSize = 11.sp)
                                             }
                                         }
 
-                                        // Progress bar for percentage of mix
-                                        LinearProgressIndicator(
-                                            progress = { (ingItem.percentage / 100.0).toFloat().coerceIn(0f, 1f) },
-                                            modifier = Modifier.fillMaxWidth().height(2.5.dp).clip(RoundedCornerShape(1.dp)),
-                                            color = if (ingItem.name.contains("Additive", ignoreCase = true)) Color(0xFF00B4D8) else Color(0xFF2E7D32),
-                                            trackColor = Color(0xFF161B22)
-                                        )
+                                        // Progress bar for remaining share of each ingredient (hidden when batch is depleted)
+                                        if (!isBatchDepleted) {
+                                            LinearProgressIndicator(
+                                                progress = { (ingItem.percentage / 100.0).toFloat().coerceIn(0f, 1f) },
+                                                modifier = Modifier.fillMaxWidth().height(2.5.dp).clip(RoundedCornerShape(1.dp)),
+                                                color = if (ingItem.name.contains("Additive", ignoreCase = true)) Color(0xFF00B4D8) else Color(0xFF2E7D32),
+                                                trackColor = Color(0xFF161B22)
+                                            )
+                                        }
 
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -2277,8 +2594,9 @@ fun FeedScreen(viewModel: MainViewModel) {
                                                 fontSize = 10.5.sp
                                             )
                                             Text(
-                                                "~${String.format(Locale.US, "%.1f", ingItem.remainingKg)} kg remaining",
-                                                color = Color(0xFF81C784),
+                                                if (isBatchDepleted || ingItem.remainingKg <= 0.01) "Depleted (0.0 kg)"
+                                                else "~${String.format(Locale.US, "%.1f", ingItem.remainingKg)} kg remaining",
+                                                color = if (isBatchDepleted || ingItem.remainingKg <= 0.01) Color(0xFFE57373) else Color(0xFF81C784),
                                                 fontSize = 10.5.sp,
                                                 fontWeight = FontWeight.Medium
                                             )
@@ -2342,19 +2660,35 @@ fun FeedScreen(viewModel: MainViewModel) {
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        val targetBatch = batch
-                        showBatchDetailsDialog = false
-                        selectedBatchForAdditive = targetBatch
-                        showAddBatchAdditiveDialog = true
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B3A4B)),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Icon(Icons.Default.Science, null, tint = Color(0xFF90E0EF), modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("+ Add Additive", color = Color(0xFF90E0EF), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val targetBatch = batch
+                            showBatchDetailsDialog = false
+                            selectedBatchForAdjust = targetBatch
+                            showAdjustBatchDialog = true
+                        },
+                        border = BorderStroke(1.dp, Color(0xFF64B5F6)),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(Icons.Default.Edit, null, tint = Color(0xFF64B5F6), modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Adjust kg", color = Color(0xFF64B5F6), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = {
+                            val targetBatch = batch
+                            showBatchDetailsDialog = false
+                            selectedBatchForAdditive = targetBatch
+                            showAddBatchAdditiveDialog = true
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B3A4B)),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(Icons.Default.Science, null, tint = Color(0xFF90E0EF), modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("+ Additive", color = Color(0xFF90E0EF), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
                 }
             },
             dismissButton = {
@@ -2363,6 +2697,78 @@ fun FeedScreen(viewModel: MainViewModel) {
                     shape = RoundedCornerShape(8.dp)
                 ) {
                     Text("Close", color = Color(0xFF8B949E))
+                }
+            }
+        )
+    }
+
+    // ── ADJUST MIXED BATCH REMAINING WEIGHT / PRICE DIALOG ───────────────────
+    if (showAdjustBatchDialog && selectedBatchForAdjust != null) {
+        val context = LocalContext.current
+        val batch = selectedBatchForAdjust!!
+        var remKgStr by remember(batch) { mutableStateOf(String.format(Locale.US, "%.1f", batch.remaining_kg)) }
+        var cpkStr by remember(batch) { mutableStateOf(String.format(Locale.US, "%.1f", batch.cost_per_kg)) }
+
+        AlertDialog(
+            onDismissRequest = { showAdjustBatchDialog = false },
+            containerColor = Color(0xFF161B22),
+            title = {
+                Text("Adjust Batch Stock & Cost", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Set the exact remaining kg in ${batch.name} to match your physical feed store, or correct cost per kg.",
+                        color = Color(0xFFC9D1D9),
+                        fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                        value = remKgStr,
+                        onValueChange = { remKgStr = it.filter { c -> c.isDigit() || c == '.' } },
+                        label = { Text("Exact Remaining Stock (kg)") },
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color(0xFF64B5F6),
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
+                        )
+                    )
+                    OutlinedTextField(
+                        value = cpkStr,
+                        onValueChange = { cpkStr = it.filter { c -> c.isDigit() || c == '.' } },
+                        label = { Text("Cost per kg (KSh)") },
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color(0xFF64B5F6),
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
+                        )
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val newRem = remKgStr.toDoubleOrNull()
+                        val newCpk = cpkStr.toDoubleOrNull()
+                        if (newRem != null && newRem >= 0.0) {
+                            viewModel.adjustMixedBatchStock(batch.id, newRem, newCpk)
+                            Toast.makeText(context, "Updated ${batch.name} to ${formatKgDisplay(newRem)}", Toast.LENGTH_SHORT).show()
+                            showAdjustBatchDialog = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2))
+                ) {
+                    Text("Save Stock", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showAdjustBatchDialog = false }) {
+                    Text("Cancel", color = Color(0xFF8B949E))
                 }
             }
         )
@@ -2529,6 +2935,76 @@ fun FeedScreen(viewModel: MainViewModel) {
         )
     }
 
+    if (showAddFormulaIngDialog) {
+        var newIngName by remember { mutableStateOf("") }
+        var newIngRole by remember { mutableStateOf("Added Ingredient") }
+        var newIngPctStr by remember { mutableStateOf("5.0") }
+
+        AlertDialog(
+            onDismissRequest = { showAddFormulaIngDialog = false },
+            containerColor = Color(0xFF161B22),
+            title = { Text("Add Ingredient to $selectedPreset", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (ingredients.isNotEmpty()) {
+                        Text("Quick Pick from Your Inventory:", color = Color(0xFF8B949E), fontSize = 11.5.sp)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            ingredients.forEach { inv ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (newIngName.equals(inv.name, ignoreCase = true)) Color(0xFF1B3A1B) else Color(0xFF21262D),
+                                    border = BorderStroke(1.dp, if (newIngName.equals(inv.name, ignoreCase = true)) Color(0xFF4CAF50) else Color(0xFF30363D)),
+                                    modifier = Modifier.fillMaxWidth().clickable {
+                                        newIngName = inv.name
+                                        newIngRole = if (inv.name.contains("cotton", true)) "Oilseed protein (4-7% safe)" else inv.type
+                                    }
+                                ) {
+                                    Row(
+                                        Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(inv.name, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                        Text("${String.format(Locale.US, "%.1f", inv.stock_kg)} kg • KSh ${inv.cost_per_kg.toInt()}/kg", color = Color(0xFF8B949E), fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FormField("Ingredient Name *", newIngName, { newIngName = it }, placeholder = "e.g. Cotton Seedcake, Rice Bran")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(Modifier.weight(1f)) {
+                            FormField("Inclusion % *", newIngPctStr, { newIngPctStr = it.filter { c -> c.isDigit() || c == '.' } }, keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal, placeholder = "e.g. 5.0")
+                        }
+                        Box(Modifier.weight(1f)) {
+                            FormField("Role / Note", newIngRole, { newIngRole = it }, placeholder = "Protein / Energy")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                val pctVal = newIngPctStr.toDoubleOrNull() ?: 0.0
+                Button(
+                    enabled = newIngName.isNotBlank() && pctVal > 0.0,
+                    onClick = {
+                        val listCopy = activeRecipeIngredients.toMutableList()
+                        listCopy.add(Ingredient(newIngName.trim(), newIngRole.ifBlank { "Custom Ingredient" }, pctVal * 10.0))
+                        customFormulaMap[selectedPreset] = listCopy
+                        showAddFormulaIngDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+                ) {
+                    Text("Add to Formula", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showAddFormulaIngDialog = false }) {
+                    Text("Cancel", color = Color(0xFF8B949E))
+                }
+            }
+        )
+    }
+
 // ── Mix Batch Dialog ─────────────────────────────────────────────────────
     if (showMixBatchDialog) {
         // Build mix items from the current recipe + inventory using fuzzy matching
@@ -2544,7 +3020,7 @@ fun FeedScreen(viewModel: MainViewModel) {
             )
         }
         // User-toggled inclusion state
-        val includedState = remember(selectedPreset, batchKg) {
+        val includedState = remember(selectedPreset, batchKg, currentRecipe.ingredients.size) {
             recipeIngItems.map { it.ingredientId != null }.toMutableStateList()
         }
 
@@ -2717,13 +3193,14 @@ fun FeedScreen(viewModel: MainViewModel) {
 
                     ingredients.forEach { ing ->
                         val curKgStr = inputKgMap[ing.id] ?: "0.0"
-                        val kgVal = curKgStr.toDoubleOrNull() ?: 0.0
+                        val kgVal = (curKgStr.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
                         val lineCost = kgVal * ing.cost_per_kg
+                        val exceedsStock = ing.stock_kg > 0.01 && kgVal > ing.stock_kg + 0.01
 
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = Color(0xFF0D1117),
-                            border = BorderStroke(1.dp, if (kgVal > 0) Color(0xFF238636) else Color(0xFF30363D)),
+                            border = BorderStroke(1.dp, if (exceedsStock) Color(0xFFFFB74D) else if (kgVal > 0) Color(0xFF238636) else Color(0xFF30363D)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -2735,9 +3212,16 @@ fun FeedScreen(viewModel: MainViewModel) {
                                     Text(ing.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                     Text(
                                         "${String.format(Locale.US, "%.1f", ing.stock_kg)} kg avail • KSh ${String.format(Locale.US, "%.1f", ing.cost_per_kg)}/kg",
-                                        color = Color(0xFF8B949E),
+                                        color = if (exceedsStock) Color(0xFFFFB74D) else Color(0xFF8B949E),
                                         fontSize = 11.sp
                                     )
+                                    if (exceedsStock) {
+                                        Text(
+                                            "Warning: exceeds ${String.format(Locale.US, "%.1f", ing.stock_kg)} kg stock (inventory clamps at 0 kg)",
+                                            color = Color(0xFFFFB74D),
+                                            fontSize = 10.sp
+                                        )
+                                    }
                                     if (kgVal > 0) {
                                         Text(
                                             "Subtotal: KSh ${String.format(Locale.US, "%,.0f", lineCost)}",
@@ -2837,6 +3321,7 @@ fun FeedScreen(viewModel: MainViewModel) {
         var clearLogsChecked by remember { mutableStateOf(true) }
         var clearBatchesChecked by remember { mutableStateOf(true) }
         var resetIngredientStockChecked by remember { mutableStateOf(false) }
+        var clearPurchasesChecked by remember { mutableStateOf(false) }
         val context = LocalContext.current
 
         AlertDialog(
@@ -2902,6 +3387,19 @@ fun FeedScreen(viewModel: MainViewModel) {
                         Spacer(Modifier.width(8.dp))
                         Text("Reset Raw Ingredient Stock to 0 kg", color = Color.White, fontSize = 13.sp)
                     }
+
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = clearPurchasesChecked,
+                            onCheckedChange = { clearPurchasesChecked = it },
+                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFFE53935))
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Clear Feed Purchase & Expense Records (P&L)", color = Color.White, fontSize = 13.sp)
+                    }
                 }
             },
             confirmButton = {
@@ -2910,7 +3408,8 @@ fun FeedScreen(viewModel: MainViewModel) {
                         viewModel.clearFeedData(
                             clearLogs = clearLogsChecked,
                             clearBatches = clearBatchesChecked,
-                            clearIngredients = resetIngredientStockChecked
+                            clearIngredients = resetIngredientStockChecked,
+                            clearPurchases = clearPurchasesChecked
                         )
                         Toast.makeText(context, "Feed records cleared successfully", Toast.LENGTH_SHORT).show()
                         showResetFeedDialog = false
@@ -2940,12 +3439,12 @@ if (showAddInventoryDialog) {
         var selectedStageCategory by remember { mutableStateOf("Grower") }
         val stageCategories = listOf("Creep/Starter", "Weaner", "Grower", "Finisher", "Sow/Gilt", "All Stages")
 
-        val numBags = numBagsStr.toIntOrNull() ?: 1
-        val bagSize = bagSizeStr.toDoubleOrNull() ?: 70.0
-        val bagPrice = bagPriceStr.toDoubleOrNull() ?: 3200.0
+        val numBags = (numBagsStr.toIntOrNull() ?: 1).coerceAtLeast(1)
+        val bagSize = (bagSizeStr.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+        val bagPrice = (bagPriceStr.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
 
-        val computedStockKg = if (type == "Commercial Premix") numBags * bagSize else (rawStockStr.toDoubleOrNull() ?: 50.0)
-        val computedCostPerKg = if (type == "Commercial Premix") (if (bagSize > 0) bagPrice / bagSize else 0.0) else (rawCostPerKgStr.toDoubleOrNull() ?: 45.0)
+        val computedStockKg = if (type == "Commercial Premix") numBags * bagSize else (rawStockStr.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+        val computedCostPerKg = if (type == "Commercial Premix") (if (bagSize > 0) bagPrice / bagSize else 0.0) else (rawCostPerKgStr.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
 
         AlertDialog(
             onDismissRequest = { showAddInventoryDialog = false },
@@ -3082,26 +3581,29 @@ if (showAddInventoryDialog) {
             when (scope) {
                 "Full Herd" -> {
                     val count = pigs.count { it.status == "Active" }
-                    numPigsStr = count.coerceAtLeast(1).toString()
+                    numPigsStr = count.toString()
                 }
                 "Category" -> {
+                    val nowTs = System.currentTimeMillis()
                     val count = pigs.count { pig ->
+                        val ageW = ((nowTs - pig.birth_date) / (1000L * 60 * 60 * 24 * 7)).toInt()
+                        val stName = stages.find { it.id == pig.current_stage_id }?.name?.lowercase() ?: ""
                         pig.status == "Active" && when (cat) {
-                            "Piglets" -> pig.current_stage_id == 1L
-                            "Weaners" -> pig.current_stage_id == 2L
-                            "Growers" -> pig.current_stage_id == 3L
-                            "Finishers" -> pig.current_stage_id in listOf(4L, 5L)
-                            "Sows" -> pig.sex == "F" && pig.current_stage_id >= 4L
-                            "Gilts" -> pig.sex == "F" && pig.current_stage_id in listOf(2L, 3L)
-                            "Boars" -> pig.sex == "M" && pig.current_stage_id >= 3L
+                            "Piglets" -> stName.contains("piglet") || pig.current_stage_id == 1L || ageW < 4
+                            "Weaners" -> stName.contains("weaner") || pig.current_stage_id == 2L
+                            "Growers" -> stName.contains("grower") || pig.current_stage_id == 3L
+                            "Finishers" -> stName.contains("finisher") || stName.contains("market") || pig.current_stage_id in listOf(4L, 5L)
+                            "Sows" -> pig.sex.equals("F", true) && (stName.contains("sow") || pig.current_stage_id == 6L || ageW >= 32)
+                            "Gilts" -> pig.sex.equals("F", true) && (stName.contains("gilt") || pig.current_stage_id == 8L || ageW in 24..31)
+                            "Boars" -> pig.sex.equals("M", true) && (stName.contains("boar") || pig.current_stage_id == 7L || (ageW >= 30 && pig.current_stage_id >= 4L))
                             else -> true
                         }
                     }
-                    numPigsStr = count.coerceAtLeast(1).toString()
+                    numPigsStr = count.toString()
                 }
                 "Pen" -> {
                     val count = pigs.count { it.pen_id == pId && it.status == "Active" }
-                    numPigsStr = count.coerceAtLeast(1).toString()
+                    numPigsStr = count.toString()
                 }
                 "Single Pig" -> {
                     numPigsStr = "1"
@@ -3111,15 +3613,21 @@ if (showAddInventoryDialog) {
 
         val amountPerPig = amountPerPigStr.toDoubleOrNull() ?: 0.0
         val numPigs = numPigsStr.toIntOrNull() ?: 0
-        val totalFeedKg = amountPerPig * numPigs
-        val chosenIng = ingredients.find { it.id == selectedIngId }
+        val totalFeedKg = Math.round((amountPerPig * numPigs) * 100.0) / 100.0
+        val chosenIng = if (selectedIngId != null && selectedIngId != -1L) ingredients.find { it.id == selectedIngId } else null
+        val chosenBatch = if (feedSource == "Mixed Batch") {
+            availableMixedBatches.find { it.id == selectedMixedBatchId } ?: availableMixedBatches.firstOrNull()
+        } else null
+        val activeUnitCost = if (feedSource == "Mixed Batch") (chosenBatch?.cost_per_kg ?: 0.0) else (chosenIng?.cost_per_kg ?: 0.0)
+        val activeAvailableKg = if (feedSource == "Mixed Batch") chosenBatch?.remaining_kg else chosenIng?.stock_kg
 
-        val recGuide = remember(targetScope, selectedCategory, selectedPigId) {
+        val recGuide = remember(targetScope, selectedCategory, selectedPigId, stages) {
             when (targetScope) {
                 "Single Pig" -> {
                     val p = pigs.find { it.id == selectedPigId }
                     val ageW = if (p != null) ((System.currentTimeMillis() - p.birth_date) / (1000L * 60 * 60 * 24 * 7)).toInt() else null
-                    SwineFeedingKey.getRecommendation(weightKg = null, ageWeeks = ageW, categoryName = null)
+                    val stageCat = p?.let { stages.find { st -> st.id == it.current_stage_id }?.name }
+                    SwineFeedingKey.getRecommendation(weightKg = null, ageWeeks = ageW, categoryName = stageCat)
                 }
                 "Category" -> SwineFeedingKey.getRecommendation(weightKg = null, ageWeeks = null, categoryName = selectedCategory)
                 else -> SwineFeedingKey.getRecommendation(weightKg = null, ageWeeks = null, categoryName = "Growers")
@@ -3259,12 +3767,11 @@ if (showAddInventoryDialog) {
                                 selectedId = selectedMixedBatchId ?: availableMixedBatches.first().id,
                                 onSelect = { selectedMixedBatchId = it }
                             )
-                            val chosenBatch = availableMixedBatches.find { it.id == selectedMixedBatchId }
                             if (chosenBatch != null) {
                                 Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.fillMaxWidth()) {
                                     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text("KSh ${String.format("%.1f", chosenBatch.cost_per_kg)}/kg x ${String.format("%.1f", totalFeedKg)} kg = KSh ${String.format("%.0f", chosenBatch.cost_per_kg * totalFeedKg)}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
-                                        Text("${String.format("%.1f", chosenBatch.remaining_kg)} kg remaining in batch", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+                                        Text("KSh ${String.format(Locale.US, "%.1f", chosenBatch.cost_per_kg)}/kg x ${formatKgDisplay(totalFeedKg)} = KSh ${String.format(Locale.US, "%,.0f", chosenBatch.cost_per_kg * totalFeedKg)}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+                                        Text("${formatKgDisplay(chosenBatch.remaining_kg)} remaining in batch", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
                                         if (!chosenBatch.is_complete_formula) {
                                             Text("Incomplete mix  -  some ingredients were skipped", color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
                                         }
@@ -3400,13 +3907,36 @@ if (showAddInventoryDialog) {
                         Column(Modifier.padding(12.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text("Total Feed Output:", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                Text("${String.format("%.1f", totalFeedKg)} kg", color = Color(0xFF4CAF50), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                Text(formatKgDisplay(totalFeedKg), color = Color(0xFF4CAF50), fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             }
-                            if (chosenIng != null && chosenIng.cost_per_kg > 0) {
+                            if (activeUnitCost > 0.0) {
+                                val estCost = totalFeedKg * activeUnitCost
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text("Estimated Feed Cost:", color = Color(0xFF8B949E), fontSize = 11.sp)
-                                    Text("KSh ${(totalFeedKg * chosenIng.cost_per_kg).toInt()} (KSh ${chosenIng.cost_per_kg.toInt()}/kg)", color = Color(0xFF81C784), fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        "KSh ${String.format(Locale.US, "%,.0f", estCost)} (KSh ${String.format(Locale.US, "%.1f", activeUnitCost)}/kg)",
+                                        color = Color(0xFFFFD54F),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
                                 }
+                                if (numPigs > 1) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Cost per Pig ($numPigs pigs):", color = Color(0xFF8B949E), fontSize = 10.5.sp)
+                                        Text(
+                                            "KSh ${String.format(Locale.US, "%,.0f", estCost / numPigs)}/pig",
+                                            color = Color(0xFF81C784),
+                                            fontSize = 10.5.sp
+                                        )
+                                    }
+                                }
+                            }
+                            if (activeAvailableKg != null && totalFeedKg > activeAvailableKg + 0.01) {
+                                Text(
+                                    "Warning: Only ${formatKgDisplay(activeAvailableKg)} available in selected source. Stock will drop to 0 kg.",
+                                    color = Color(0xFFFFB74D),
+                                    fontSize = 10.5.sp
+                                )
                             }
                         }
                     }
@@ -3421,9 +3951,9 @@ if (showAddInventoryDialog) {
             },
             confirmButton = {
                 Button(
+                    enabled = totalFeedKg > 0.0 && numPigs > 0,
                     onClick = {
-                        if (totalFeedKg > 0) {
-                            val chosenBatch = availableMixedBatches.find { it.id == selectedMixedBatchId } ?: availableMixedBatches.firstOrNull()
+                        if (totalFeedKg > 0.0 && numPigs > 0) {
                             val finalFeedType = if (feedSource == "Mixed Batch") {
                                 chosenBatch?.name ?: "Mixed Batch"
                             } else if (feedType == "Raw Ingredient") {
@@ -3553,7 +4083,7 @@ fun UneditableRationListItem(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     Surface(shape = RoundedCornerShape(4.dp), color = Color(0xFF1B5E20)) {
-                        val pctText = if (percentage < 1.0) String.format(Locale.getDefault(), "%.1f%%", percentage) else "${percentage.toInt()}%"
+                        val pctText = if (kotlin.math.abs(percentage % 1.0) < 0.05) "${kotlin.math.round(percentage).toInt()}%" else String.format(Locale.US, "%.1f%%", percentage)
                         Text(pctText, color = Color(0xFF81C784), fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
                     }
                 }
@@ -3578,10 +4108,18 @@ fun UneditableRationListItem(
 
 @Composable
 fun SwineFeedingKeyTab(pigs: List<PigEntity>) {
+    val activeHerdCount = remember(pigs) { pigs.count { it.status == "Active" }.coerceAtLeast(1) }
     var calcWeightStr by remember { mutableStateOf("") }
     var calcAgeStr by remember { mutableStateOf("") }
     var calcCategory by remember { mutableStateOf<String?>("Growers") }
-    var herdCountStr by remember { mutableStateOf("10") }
+    var herdCountStr by remember { mutableStateOf(activeHerdCount.toString()) }
+    var hasEditedHerdCount by remember { mutableStateOf(false) }
+
+    LaunchedEffect(activeHerdCount) {
+        if (!hasEditedHerdCount) {
+            herdCountStr = activeHerdCount.toString()
+        }
+    }
 
     val weightVal = calcWeightStr.toDoubleOrNull()
     val ageVal = calcAgeStr.toIntOrNull()
@@ -3589,7 +4127,7 @@ fun SwineFeedingKeyTab(pigs: List<PigEntity>) {
         SwineFeedingKey.getRecommendation(weightVal, ageVal, calcCategory)
     }
 
-    val herdCount = herdCountStr.toIntOrNull() ?: 1
+    val herdCount = (herdCountStr.toIntOrNull() ?: 0).coerceAtLeast(0)
     val totalHerdDailyKg = rec.dailyFeedRationKg * herdCount
     val bags70kg = totalHerdDailyKg / 70.0
 
@@ -3733,39 +4271,27 @@ fun SwineFeedingKeyTab(pigs: List<PigEntity>) {
                                 }
                             }
 
-                            // Batch / Herd Daily Feed projection
+                            // Typed herd size input (no preset option chips)
                             HorizontalDivider(color = Color(0xFF1F3D24))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Calculate for herd size:", color = Color(0xFF8B949E), fontSize = 11.sp)
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    listOf("5", "10", "20", "50").forEach { presetCount ->
-                                        FilterChip(
-                                            selected = herdCountStr == presetCount,
-                                            onClick = { herdCountStr = presetCount },
-                                            label = { Text("$presetCount pigs", fontSize = 10.sp) },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                selectedContainerColor = Color(0xFF2E7D32),
-                                                selectedLabelColor = Color.White,
-                                                containerColor = Color(0xFF1F242C),
-                                                labelColor = Color(0xFF8B949E)
-                                            )
-                                        )
-                                    }
-                                }
-                            }
+                            FormField(
+                                label = "Herd Size (number of pigs)",
+                                value = herdCountStr,
+                                onValueChange = { input ->
+                                    hasEditedHerdCount = true
+                                    herdCountStr = input.filter { ch -> ch.isDigit() }.take(6)
+                                },
+                                keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
+                                placeholder = "Enter number of pigs (e.g. $activeHerdCount)"
+                            )
                             Surface(shape = RoundedCornerShape(8.dp), color = Color(0xFF0E170E)) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp).fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("$herdCount pigs daily requirement:", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Text("$herdCount ${if (herdCount == 1) "pig" else "pigs"} daily requirement:", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                     Text(
-                                        "${String.format("%.1f", totalHerdDailyKg)} kg / day (~${String.format("%.2f", bags70kg)} 70kg bags)",
+                                        "${String.format(Locale.US, "%.1f", totalHerdDailyKg)} kg / day (~${String.format(Locale.US, "%.2f", bags70kg)} 70kg bags)",
                                         color = Color(0xFF4CAF50),
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold

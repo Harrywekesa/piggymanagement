@@ -28,7 +28,10 @@ import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import com.phms.app.data.local.entity.BuyerEntity
 import com.phms.app.data.local.entity.PigEntity
+import com.phms.app.data.local.entity.PigStageHistoryEntity
+import com.phms.app.domain.calculator.FeedCalculator
 import com.phms.app.ui.viewmodel.MainViewModel
+import kotlinx.coroutines.flow.first
 
 enum class SaleStep { SELECT_PIGS, SET_PRICE, BUYER_DETAILS, CONFIRM }
 
@@ -40,6 +43,8 @@ fun SaleFlowScreen(viewModel: MainViewModel, navController: NavController) {
     val buyers by viewModel.buyers.collectAsState()
     val healthEvents by viewModel.repository.allHealthEvents.collectAsState(initial = emptyList())
     val feedingLogs by viewModel.repository.allFeedingLogs.collectAsState(initial = emptyList())
+    val mixedBatches by viewModel.mixedBatches.collectAsState()
+    val ingredients by viewModel.feedIngredients.collectAsState()
     val marketReadyPigs = allPigs.filter { it.status == "Active" }
 
     var currentStep by remember { mutableStateOf(SaleStep.SELECT_PIGS) }
@@ -53,7 +58,7 @@ fun SaleFlowScreen(viewModel: MainViewModel, navController: NavController) {
 
     val now = System.currentTimeMillis()
     fun getWithdrawalForPig(pig: PigEntity): com.phms.app.data.local.entity.HealthEventEntity? {
-        val pigStageName = stages.find { it.id == pig.current_stage_id }?.name
+        val pigStageName = FeedCalculator.resolveStageName(pig.current_stage_id, stages)
         return healthEvents.firstOrNull { event ->
             (event.pig_id == pig.id ||
              event.target_scope == "Herd" ||
@@ -94,26 +99,49 @@ fun SaleFlowScreen(viewModel: MainViewModel, navController: NavController) {
         value = map
     }
 
+    val stageHistoryByPigId by produceState<Map<Long, List<PigStageHistoryEntity>>>(
+        initialValue = emptyMap(),
+        key1 = selectedPigIds.toList()
+    ) {
+        val map = mutableMapOf<Long, List<PigStageHistoryEntity>>()
+        selectedPigs.forEach { pig ->
+            map[pig.id] = viewModel.repository.growthStageDao.getStageHistoryForPig(pig.id).first()
+        }
+        value = map
+    }
+
     // Effective weight per pig: use manual entry if valid, else DB value
     fun effectiveWeight(pigId: Long): Double =
         manualWeightStrings[pigId]?.toDoubleOrNull() ?: pigDbWeights[pigId] ?: 85.0
 
     val totalWeight = selectedPigs.sumOf { effectiveWeight(it.id) }
     val price = pricePerKg.toDoubleOrNull() ?: 0.0
-    val totalAmount = totalWeight * price
 
     val selectedWithWithdrawal = selectedPigs.mapNotNull { pig -> getWithdrawalForPig(pig)?.let { pig to it } }
 
-    val directFeedCost = selectedPigs.sumOf { pig ->
-        feedingLogs.filter { it.pig_id == pig.id }.sumOf { it.quantity_kg * 60.0 }
+    val saleEconomics = remember(
+        selectedPigs, totalWeight, price, feedingLogs, mixedBatches, ingredients, healthEvents, stages, stageHistoryByPigId
+    ) {
+        FeedCalculator.computeProjectedSaleEconomics(
+            selectedPigs = selectedPigs,
+            totalWeightKg = totalWeight,
+            pricePerKg = price,
+            feedingLogs = feedingLogs,
+            mixedBatches = mixedBatches,
+            ingredients = ingredients,
+            healthEvents = healthEvents,
+            stages = stages,
+            stageHistoryByPigId = stageHistoryByPigId
+        )
     }
-    val totalFeedCost = if (directFeedCost > 500.0) directFeedCost else (totalWeight * 2.8 * 55.0)
-    val totalMedCost = selectedPigs.sumOf { pig -> healthEvents.filter { it.pig_id == pig.id }.sumOf { it.cost } }
-    val totalBaseCost = selectedPigs.sumOf { pig -> if ((pig.purchase_price ?: 0.0) > 0.0) pig.purchase_price!! else 2500.0 }
-    val totalLifetimeInvestment = totalFeedCost + totalMedCost + totalBaseCost
-    val breakEvenPricePerKg = if (totalWeight > 0.0) totalLifetimeInvestment / totalWeight else 0.0
-    val projectedProfit = totalAmount - totalLifetimeInvestment
-    val profitMarginPct = if (totalAmount > 0.0) (projectedProfit / totalAmount) * 100.0 else 0.0
+    val totalAmount = saleEconomics.totalAmount
+    val totalFeedCost = saleEconomics.totalFeedCost
+    val totalMedCost = saleEconomics.totalMedCost
+    val totalBaseCost = saleEconomics.totalBaseCost
+    val totalLifetimeInvestment = saleEconomics.totalLifetimeInvestment
+    val breakEvenPricePerKg = saleEconomics.breakEvenPricePerKg
+    val projectedProfit = saleEconomics.projectedProfit
+    val profitMarginPct = saleEconomics.profitMarginPct
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -352,7 +380,7 @@ fun SaleFlowScreen(viewModel: MainViewModel, navController: NavController) {
                                             Text("KSh ${totalLifetimeInvestment.toInt()}", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                                         }
                                         Text(
-                                            "Feed: KSh ${totalFeedCost.toInt()} • Meds: KSh ${totalMedCost.toInt()} • Piglet: KSh ${totalBaseCost.toInt()}",
+                                            "Feed: KSh ${totalFeedCost.toInt()} • Meds: KSh ${totalMedCost.toInt()} • Stock: KSh ${totalBaseCost.toInt()}",
                                             color = Color(0xFF6E7681),
                                             fontSize = 10.5.sp
                                         )

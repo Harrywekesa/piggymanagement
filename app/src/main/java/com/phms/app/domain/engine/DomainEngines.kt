@@ -2,6 +2,8 @@ package com.phms.app.domain.engine
 
 import com.phms.app.data.local.dao.*
 import com.phms.app.data.local.entity.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
 
@@ -166,16 +168,19 @@ class PromotionEngine(
 
     suspend fun autoEvaluateWeightStage(pigId: Long, weightKg: Double): Long? {
         val pig = pigDao.getPigById(pigId) ?: return null
+        // Preserve breeding roles (Sow=6, Boar=7, Gilt=8) from accidental overwrite
+        if (pig.current_stage_id > 5L) return pig.current_stage_id
         val targetStageId = when {
-            weightKg < 15.0 -> 1L // Piglet
-            weightKg < 30.0 -> 2L // Weaner
-            weightKg < 60.0 -> 3L // Grower
-            else -> 4L           // Finisher (Market Ready)
+            weightKg < 7.0 -> 1L  // Piglet (1.5 - 7.0 kg)
+            weightKg < 25.0 -> 2L // Weaner (7.0 - 25.0 kg)
+            weightKg < 60.0 -> 3L // Grower (25.0 - 60.0 kg)
+            weightKg < 90.0 -> 4L // Finisher (60.0 - 90.0 kg)
+            else -> 5L            // Market Ready (90.0+ kg)
         }
 
         if (pig.current_stage_id < targetStageId) {
             promotePig(pigId, targetStageId, null, user = "System (Weight Auto)", notes = "Auto-promoted upon reaching ${weightKg}kg")
-            if (targetStageId == 4L) {
+            if (targetStageId == 5L || weightKg >= 90.0) {
                 val existingAlert = alertDao.getActiveAlertForPig("Market Ready", pigId)
                 if (existingAlert == null) {
                     alertDao.insertAlert(
@@ -183,7 +188,7 @@ class PromotionEngine(
                             type = "Market Ready",
                             priority = "High",
                             related_pig_id = pigId,
-                            message = "Pig #${pig.tag_number} reached ${weightKg}kg (Finisher stage) and is ready for market!",
+                            message = "Pig #${pig.tag_number} reached ${weightKg}kg (Market Ready) and is ready for sale!",
                             created_date = System.currentTimeMillis()
                         )
                     )
@@ -404,7 +409,8 @@ data class AutoFeedingCategoryPlan(
     val crudeProtein: String,
     val matchedIngredient: FeedIngredientEntity?,
     val willDeductStock: Boolean,
-    val matchedMixedBatch: MixedBatchEntity? = null
+    val matchedMixedBatch: MixedBatchEntity? = null,
+    val unitCostPerKg: Double = 0.0
 )
 
 data class AutoFeedingSummary(
@@ -429,8 +435,73 @@ data class TodayFeedingStatus(
 
 object AutoFeedingEngine {
 
+    private val autoFeedMutex = Mutex()
+
+    private fun round2(v: Double): Double = Math.round(v * 100.0) / 100.0
+
+    fun dayStartMs(timeMs: Long): Long {
+        return Calendar.getInstance().apply {
+            timeInMillis = timeMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+    }
+
+    private fun dayBoundsMs(timeMs: Long): Pair<Long, Long> {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = timeMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val start = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_YEAR, 1)
+        val end = cal.timeInMillis
+        return start to end
+    }
+
+    private fun noonOfDayMs(dayMidnightMs: Long): Long {
+        return Calendar.getInstance().apply {
+            timeInMillis = dayMidnightMs
+            set(Calendar.HOUR_OF_DAY, 12)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+    }
+
+    private fun isAutoLog(log: FeedingLogEntity): Boolean {
+        return log.feeding_time.equals("Daily Ration", ignoreCase = true) ||
+            log.notes?.contains("Automated daily ration", ignoreCase = true) == true
+    }
+
+    /**
+     * Returns true for standalone mineral/vitamin/additive ingredients (e.g. Lime, Salt, Premix Booster,
+     * DCP, Toxin Binder) that must NEVER be matched as a pig's entire daily kg ration on their own.
+     */
+    fun isMicroAdditiveIngredient(ing: FeedIngredientEntity): Boolean {
+        val nl = ing.name.lowercase()
+        val sc = ing.stage_category?.lowercase() ?: ""
+        val isCompleteBagName = (nl.contains("finisher") || nl.contains("grower") ||
+            nl.contains("weaner") || nl.contains("starter") || nl.contains("creep") ||
+            nl.contains("sow") || nl.contains("porker") || nl.contains("baconer")) &&
+            !nl.contains("premix") && !nl.contains("booster") && !nl.contains("binder")
+        if (isCompleteBagName && (ing.bag_size_kg ?: 0.0) >= 25.0) return false
+        val additiveKeywords = listOf(
+            "lime", "limestone", "calcium", "dcp", "bone", "salt",
+            "toxin", "binder", "booster", "vitamin", "mineral", "lysine",
+            "methionine", "premix", "supplement", "concentrate"
+        )
+        if (additiveKeywords.any { nl.contains(it) }) return true
+        // Explicit commercial bag of complete feed is allowed when >= 25kg with stage tag and non-additive name
+        return ing.type == "Commercial Premix" && (ing.bag_size_kg ?: 0.0) < 25.0 && sc.isBlank()
+    }
+
     fun matchIngredientForCategory(category: String, ingredients: List<FeedIngredientEntity>): FeedIngredientEntity? {
-        val withStock = ingredients.filter { it.stock_kg > 0.0 }
+        val withStock = ingredients.filter { it.stock_kg > 0.01 && !isMicroAdditiveIngredient(it) }
         if (withStock.isEmpty()) return null
 
         // Priority 1: stage_category match
@@ -469,8 +540,32 @@ object AutoFeedingEngine {
         val allStagesMatch = withStock.find { it.stage_category?.equals("All Stages", ignoreCase = true) == true }
         if (allStagesMatch != null) return allStagesMatch
 
-        // Priority 4: Commercial premix or highest stock
+        // Priority 4: Bagged complete commercial feed or highest-stock grain/feed ingredient
         return withStock.firstOrNull { it.type == "Commercial Premix" } ?: withStock.maxByOrNull { it.stock_kg }
+    }
+
+    private fun matchBatchForCategory(
+        category: String,
+        batches: List<MixedBatchEntity>,
+        availMap: Map<Long, Double>,
+        maxCreatedDayEndMs: Long? = null
+    ): MixedBatchEntity? {
+        val available = batches.filter {
+            (availMap[it.id] ?: it.remaining_kg) > 0.01 &&
+                (maxCreatedDayEndMs == null || dayStartMs(it.created_date) < maxCreatedDayEndMs)
+        }
+        if (available.isEmpty()) return null
+        return available.find { b ->
+            val bName = (b.name + " " + b.formula_name).lowercase()
+            when (category) {
+                "Piglets", "Weaners" -> bName.contains("weaner") || bName.contains("starter") || bName.contains("creep")
+                "Growers" -> bName.contains("grower")
+                "Finishers", "Market Ready" -> bName.contains("finisher") || bName.contains("porker")
+                "Pregnant Sows", "Lactating Sows", "Sows", "Gilts" -> bName.contains("sow") || bName.contains("lactat") || bName.contains("gestat")
+                "Boars" -> bName.contains("boar") || bName.contains("breeder")
+                else -> false
+            }
+        } ?: available.firstOrNull()
     }
 
     suspend fun classifyPigCategory(
@@ -483,7 +578,7 @@ object AutoFeedingEngine {
     ): String {
         val stage = stages.find { it.id == pig.current_stage_id }
         val stageName = stage?.name?.lowercase() ?: ""
-        val ageWeeks = ((now - pig.birth_date) / (1000L * 60 * 60 * 24 * 7)).toInt()
+        val ageWeeks = ((now - pig.birth_date) / (1000L * 60 * 60 * 24 * 7)).toInt().coerceAtLeast(0)
 
         // 1. Boars
         if (pig.sex.equals("M", true) && (stageName.contains("boar") || pig.current_stage_id == 7L || (ageWeeks >= 30 && pig.current_stage_id >= 4L))) {
@@ -541,19 +636,30 @@ object AutoFeedingEngine {
         growthStageDao: GrowthStageDao,
         breedingDao: BreedingDao,
         mixedBatchDao: MixedBatchDao? = null,
-        now: Long = System.currentTimeMillis()
+        now: Long = System.currentTimeMillis(),
+        birthDateCutoffMs: Long? = null
     ): List<AutoFeedingCategoryPlan> {
         val activePigs = pigDao.getActivePigsSync()
         if (activePigs.isEmpty()) return emptyList()
+
+        val eligiblePigs = if (birthDateCutoffMs != null) {
+            activePigs.filter { it.birth_date <= birthDateCutoffMs }.ifEmpty { activePigs }
+        } else {
+            activePigs
+        }
 
         val stages = growthStageDao.getAllStagesSync()
         val activePregnancies = breedingDao.getActivePregnanciesSync()
         val farrowings = breedingDao.getAllFarrowingRecordsSync()
         val weanings = breedingDao.getAllWeaningRecordsSync()
         val ingredients = feedDao.getAllIngredientsSync()
-        val mixedBatches = mixedBatchDao?.getAllMixedBatchesSync()?.filter { it.remaining_kg > 0 } ?: emptyList()
+        val mixedBatches = mixedBatchDao?.getAllMixedBatchesSync()?.filter { it.remaining_kg > 0.01 } ?: emptyList()
 
-        val categoryGroups = activePigs.groupBy { pig ->
+        // Track remaining available kg sequentially across categories so two categories don't double-count stock
+        val batchAvail = mixedBatches.associate { it.id to it.remaining_kg.coerceAtLeast(0.0) }.toMutableMap()
+        val ingAvail = ingredients.associate { it.id to it.stock_kg.coerceAtLeast(0.0) }.toMutableMap()
+
+        val categoryGroups = eligiblePigs.groupBy { pig ->
             classifyPigCategory(pig, stages, activePregnancies, farrowings, weanings, now)
         }
 
@@ -568,23 +674,21 @@ object AutoFeedingEngine {
             val count = categoryGroups[cat]?.size ?: 0
             if (count > 0) {
                 val rec = SwineFeedingKey.getRecommendation(weightKg = null, ageWeeks = null, categoryName = cat)
-                val totalKg = Math.round(rec.dailyFeedRationKg * count * 10.0) / 10.0
+                val totalKg = round2(rec.dailyFeedRationKg * count)
 
-                // Priority 1: Match available mixed batch with remaining stock
-                val matchedBatch = mixedBatches.find { b ->
-                    val bName = (b.name + " " + b.formula_name).lowercase()
-                    when (cat) {
-                        "Piglets", "Weaners" -> bName.contains("weaner") || bName.contains("starter") || bName.contains("creep")
-                        "Growers" -> bName.contains("grower")
-                        "Finishers", "Market Ready" -> bName.contains("finisher") || bName.contains("porker")
-                        "Pregnant Sows", "Lactating Sows", "Sows", "Gilts" -> bName.contains("sow") || bName.contains("lactat") || bName.contains("gestat")
-                        "Boars" -> bName.contains("boar") || bName.contains("breeder")
-                        else -> false
-                    }
-                } ?: mixedBatches.firstOrNull() // If no category-specific batch, use any mixed batch with stock
+                val matchedBatch = matchBatchForCategory(cat, mixedBatches, batchAvail)
+                val currentIngList = ingredients.map { it.copy(stock_kg = ingAvail[it.id] ?: 0.0) }
+                val matchedIng = if (matchedBatch == null) matchIngredientForCategory(cat, currentIngList) else null
 
-                // Priority 2: Fallback to raw ingredient ONLY if no mixed batch has stock
-                val matchedIng = if (matchedBatch == null) matchIngredientForCategory(cat, ingredients) else null
+                if (matchedBatch != null) {
+                    val rem = batchAvail[matchedBatch.id] ?: 0.0
+                    batchAvail[matchedBatch.id] = (rem - totalKg).coerceAtLeast(0.0)
+                } else if (matchedIng != null) {
+                    val rem = ingAvail[matchedIng.id] ?: 0.0
+                    ingAvail[matchedIng.id] = (rem - totalKg).coerceAtLeast(0.0)
+                }
+
+                val unitCost = matchedBatch?.cost_per_kg ?: matchedIng?.cost_per_kg ?: 0.0
 
                 plans.add(
                     AutoFeedingCategoryPlan(
@@ -596,7 +700,8 @@ object AutoFeedingEngine {
                         crudeProtein = rec.crudeProtein,
                         matchedIngredient = matchedIng,
                         willDeductStock = (matchedBatch != null || matchedIng != null),
-                        matchedMixedBatch = matchedBatch
+                        matchedMixedBatch = matchedBatch,
+                        unitCostPerKg = unitCost
                     )
                 )
             }
@@ -609,19 +714,9 @@ object AutoFeedingEngine {
         feedDao: FeedDao,
         dateMs: Long = System.currentTimeMillis()
     ): Boolean {
-        val cal = Calendar.getInstance().apply {
-            timeInMillis = dateMs
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
-        val startOfDay = cal.timeInMillis
-        val todayLogs = feedDao.getFeedingLogsSince(startOfDay)
-        return todayLogs.any {
-            it.notes?.contains("Automated daily ration", ignoreCase = true) == true ||
-            it.feeding_time.equals("Daily Ration", ignoreCase = true)
-        }
+        val (startOfDay, endOfDay) = dayBoundsMs(dateMs)
+        val dayLogs = feedDao.getFeedingLogsBetween(startOfDay, endOfDay)
+        return dayLogs.any { isAutoLog(it) }
     }
 
     suspend fun getTodayFeedingStatus(
@@ -632,36 +727,35 @@ object AutoFeedingEngine {
         mixedBatchDao: MixedBatchDao? = null,
         dateMs: Long = System.currentTimeMillis()
     ): TodayFeedingStatus {
-        val cal = Calendar.getInstance().apply {
-            timeInMillis = dateMs
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
-        val startOfDay = cal.timeInMillis
-        val todayLogs = feedDao.getFeedingLogsSince(startOfDay)
-        val autoLogs = todayLogs.filter {
-            it.notes?.contains("Automated daily ration", ignoreCase = true) == true ||
-            it.feeding_time.equals("Daily Ration", ignoreCase = true)
-        }
+        val (startOfDay, endOfDay) = dayBoundsMs(dateMs)
+        val dayLogs = feedDao.getFeedingLogsBetween(startOfDay, endOfDay)
+        val autoLogs = dayLogs.filter { isAutoLog(it) }
+        val activePigs = pigDao.getActivePigsSync().size
 
-        val isLogged = autoLogs.isNotEmpty()
-        val totalKgLogged = autoLogs.sumOf { it.quantity_kg }
-        val totalPigsFed = autoLogs.sumOf { it.num_pigs }
-        val lastTimestamp = autoLogs.maxOfOrNull { it.date }
+        val hasManualFullHerd = dayLogs.any { it.target_scope.equals("Full Herd", ignoreCase = true) }
+        val isLogged = autoLogs.isNotEmpty() || hasManualFullHerd
+        val relevantLogs = when {
+            autoLogs.isNotEmpty() -> autoLogs
+            hasManualFullHerd -> dayLogs
+            else -> emptyList()
+        }
+        val totalKgLogged = round2(dayLogs.sumOf { it.quantity_kg })
+        // Group by category so stock-split logs on the same day don't double-count pigs
+        val totalPigsFed = if (relevantLogs.isEmpty()) 0 else relevantLogs.groupBy { it.category ?: it.target_scope }.values.sumOf { catLogs ->
+            catLogs.maxOf { it.num_pigs }
+        }.coerceAtMost(activePigs.coerceAtLeast(1))
+        val lastTimestamp = dayLogs.maxOfOrNull { it.date }
 
         val plans = prepareDailyFeedingPlan(pigDao, feedDao, growthStageDao, breedingDao, mixedBatchDao, dateMs)
-        val activePigs = pigDao.getActivePigsSync().size
-        val plannedTotalKg = plans.sumOf { it.totalFeedKg }
+        val plannedTotalKg = round2(plans.sumOf { it.totalFeedKg })
 
         return TodayFeedingStatus(
             isLoggedToday = isLogged,
-            totalKgLoggedToday = Math.round(totalKgLogged * 10.0) / 10.0,
+            totalKgLoggedToday = totalKgLogged,
             totalPigsFedToday = totalPigsFed,
             activePigsCount = activePigs,
             plannedCategoriesCount = plans.size,
-            plannedTotalKg = Math.round(plannedTotalKg * 10.0) / 10.0,
+            plannedTotalKg = plannedTotalKg,
             lastLoggedTimestamp = lastTimestamp,
             plans = plans
         )
@@ -676,8 +770,70 @@ object AutoFeedingEngine {
         mixedBatchDao: MixedBatchDao? = null,
         currentTimeMs: Long = System.currentTimeMillis(),
         isManualTrigger: Boolean = false
+    ): AutoFeedingSummary = autoFeedMutex.withLock {
+        executeDailyFeedingLocked(
+            pigDao = pigDao,
+            feedDao = feedDao,
+            growthStageDao = growthStageDao,
+            breedingDao = breedingDao,
+            alertDao = alertDao,
+            mixedBatchDao = mixedBatchDao,
+            currentTimeMs = currentTimeMs,
+            isManualTrigger = isManualTrigger,
+            emitAlert = true
+        )
+    }
+
+    private suspend fun executeDailyFeedingLocked(
+        pigDao: PigDao,
+        feedDao: FeedDao,
+        growthStageDao: GrowthStageDao,
+        breedingDao: BreedingDao,
+        alertDao: AlertDao,
+        mixedBatchDao: MixedBatchDao? = null,
+        currentTimeMs: Long = System.currentTimeMillis(),
+        isManualTrigger: Boolean = false,
+        emitAlert: Boolean = true,
+        enforceBatchCreatedDate: Boolean = false
     ): AutoFeedingSummary {
-        val plans = prepareDailyFeedingPlan(pigDao, feedDao, growthStageDao, breedingDao, mixedBatchDao, currentTimeMs)
+        val (startOfDay, endOfDay) = dayBoundsMs(currentTimeMs)
+
+        // ── 1. Restore stock for any existing auto-feed logs on this target day ──
+        val existingLogs = feedDao.getAutoFeedingLogsForDate(startOfDay, endOfDay)
+        for (old in existingLogs) {
+            val restoreKg = old.deducted_kg ?: if (old.mixed_batch_id != null || old.ingredient_id != null) old.quantity_kg else 0.0
+            if (restoreKg > 0.0) {
+                if (old.mixed_batch_id != null) {
+                    mixedBatchDao?.addStockToBatch(old.mixed_batch_id, restoreKg)
+                } else if (old.ingredient_id != null) {
+                    feedDao.addStock(old.ingredient_id, restoreKg)
+                }
+            }
+        }
+        feedDao.deleteAutoFeedingLogsForDate(startOfDay, endOfDay)
+
+        // ── 2. Build plans AFTER restoration so available stock reflects restored kg ──
+        val activePigs = pigDao.getActivePigsSync()
+        if (activePigs.isEmpty()) {
+            return AutoFeedingSummary(
+                executed = false,
+                totalPigsFed = 0,
+                totalFeedKg = 0.0,
+                categoriesFed = 0,
+                plans = emptyList(),
+                message = "No active pigs in herd to feed."
+            )
+        }
+
+        val plans = prepareDailyFeedingPlan(
+            pigDao = pigDao,
+            feedDao = feedDao,
+            growthStageDao = growthStageDao,
+            breedingDao = breedingDao,
+            mixedBatchDao = mixedBatchDao,
+            now = currentTimeMs,
+            birthDateCutoffMs = endOfDay
+        )
         if (plans.isEmpty()) {
             return AutoFeedingSummary(
                 executed = false,
@@ -689,82 +845,140 @@ object AutoFeedingEngine {
             )
         }
 
-        // ── Calculate start/end of target day ───────────────────────────────
-        val cal = Calendar.getInstance().apply {
-            timeInMillis = currentTimeMs
-            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
-        }
-        val startOfDay = cal.timeInMillis
-        val endOfDay = startOfDay + 24 * 60 * 60 * 1000L
+        // ── 3. Maintain live mutable stock trackers & split safely on exhaustion ──
+        val allBatches = mixedBatchDao?.getAllMixedBatchesSync() ?: emptyList()
+        val batchAvail = allBatches.associate { it.id to it.remaining_kg.coerceAtLeast(0.0) }.toMutableMap()
+        val allIngredients = feedDao.getAllIngredientsSync()
+        val ingAvail = allIngredients.associate { it.id to it.stock_kg.coerceAtLeast(0.0) }.toMutableMap()
 
-        // ── Remove any existing auto-feed logs for this day and restore stock ─
-        val existingLogs = feedDao.getAutoFeedingLogsForDate(startOfDay, endOfDay)
-        for (old in existingLogs) {
-            // Restore stock that was previously deducted for this log
-            if (old.mixed_batch_id != null && old.quantity_kg > 0.0) {
-                mixedBatchDao?.addStockToBatch(old.mixed_batch_id, old.quantity_kg)
-            } else if (old.ingredient_id != null && old.quantity_kg > 0.0) {
-                feedDao.addStock(old.ingredient_id, old.quantity_kg)
-            }
-        }
-        feedDao.deleteAutoFeedingLogsForDate(startOfDay, endOfDay)
-
-        // ── Insert fresh logs for today ──────────────────────────────────────
         val totalPigs = plans.sumOf { it.pigCount }
-        val totalFeedKg = Math.round(plans.sumOf { it.totalFeedKg } * 10.0) / 10.0
+        val totalFeedKg = round2(plans.sumOf { it.totalFeedKg })
 
         for (plan in plans) {
-            val feedTypeName = plan.matchedMixedBatch?.name ?: plan.matchedIngredient?.name ?: plan.recommendedFeedType
-            feedDao.insertFeedingLog(
-                FeedingLogEntity(
-                    date = currentTimeMs,
-                    feeding_time = "Daily Ration",
-                    feed_type = feedTypeName,
-                    quantity_kg = plan.totalFeedKg,
-                    num_pigs = plan.pigCount,
-                    target_scope = "Category",
-                    category = plan.categoryName,
-                    ingredient_id = plan.matchedIngredient?.id,
-                    mixed_batch_id = plan.matchedMixedBatch?.id,
-                    notes = "Automated daily ration: ${plan.rationPerPigKg} kg/pig (${plan.crudeProtein})"
-                )
-            )
+            var remainingToLog = plan.totalFeedKg
 
-            // Deduct stock from mixed batch if matched
-            if (plan.matchedMixedBatch != null) {
-                mixedBatchDao?.deductFromBatch(plan.matchedMixedBatch.id, plan.totalFeedKg)
-            } else if (plan.matchedIngredient != null) {
-                feedDao.deductStock(plan.matchedIngredient.id, plan.totalFeedKg)
+            while (remainingToLog > 0.01) {
+                val maxBatchCreatedEnd = if (enforceBatchCreatedDate) endOfDay else null
+                val matchedBatch = matchBatchForCategory(plan.categoryName, allBatches, batchAvail, maxBatchCreatedEnd)
+                val currentIngList = allIngredients.map { it.copy(stock_kg = ingAvail[it.id] ?: 0.0) }
+                val matchedIng = if (matchedBatch == null) matchIngredientForCategory(plan.categoryName, currentIngList) else null
 
-                val updatedIng = feedDao.getIngredientById(plan.matchedIngredient.id)
-                if (updatedIng != null && updatedIng.stock_kg <= updatedIng.reorder_level) {
-                    val alertType = "Low Feed"
-                    val msg = "${updatedIng.name} stock is LOW (${String.format("%.1f", updatedIng.stock_kg)} kg remaining, reorder level: ${updatedIng.reorder_level} kg)."
-                    val existing = alertDao.getActiveAlertByKeyword(alertType, updatedIng.name)
-                    if (existing == null) {
-                        alertDao.insertAlert(
-                            AlertEntity(
-                                type = alertType,
-                                priority = "High",
-                                message = msg,
-                                created_date = currentTimeMs
-                            )
-                        )
+                if (matchedBatch != null) {
+                    val avail = batchAvail[matchedBatch.id] ?: 0.0
+                    val takeKg = round2(minOf(avail, remainingToLog)).coerceAtMost(avail)
+                    if (takeKg <= 0.01) {
+                        batchAvail[matchedBatch.id] = 0.0
+                        continue
                     }
+
+                    // Snap <= 0.01 leftover dust cleanly to 0.0
+                    val deductActual = if (avail - takeKg <= 0.01) avail else takeKg
+                    mixedBatchDao?.deductFromBatch(matchedBatch.id, deductActual)
+                    batchAvail[matchedBatch.id] = if (avail - deductActual <= 0.01) 0.0 else (avail - deductActual)
+
+                    val isSplit = takeKg < plan.totalFeedKg - 0.01
+                    val noteSuffix = if (isSplit) " [Split batch: ${String.format(java.util.Locale.US, "%.1f", takeKg)}/${String.format(java.util.Locale.US, "%.1f", plan.totalFeedKg)} kg]" else ""
+
+                    feedDao.insertFeedingLog(
+                        FeedingLogEntity(
+                            date = currentTimeMs,
+                            feeding_time = "Daily Ration",
+                            feed_type = matchedBatch.name,
+                            quantity_kg = takeKg,
+                            num_pigs = plan.pigCount,
+                            target_scope = "Category",
+                            category = plan.categoryName,
+                            ingredient_id = null,
+                            mixed_batch_id = matchedBatch.id,
+                            notes = "Automated daily ration: ${plan.rationPerPigKg} kg/pig (${plan.crudeProtein})$noteSuffix",
+                            cost_per_kg = matchedBatch.cost_per_kg,
+                            deducted_kg = deductActual
+                        )
+                    )
+                    remainingToLog = round2(remainingToLog - takeKg)
+                } else if (matchedIng != null) {
+                    val avail = ingAvail[matchedIng.id] ?: 0.0
+                    val takeKg = round2(minOf(avail, remainingToLog)).coerceAtMost(avail)
+                    if (takeKg <= 0.01) {
+                        ingAvail[matchedIng.id] = 0.0
+                        continue
+                    }
+
+                    val deductActual = if (avail - takeKg <= 0.01) avail else takeKg
+                    feedDao.deductStock(matchedIng.id, deductActual)
+                    val updatedAvail = if (avail - deductActual <= 0.01) 0.0 else (avail - deductActual)
+                    ingAvail[matchedIng.id] = updatedAvail
+
+                    if (updatedAvail <= matchedIng.reorder_level) {
+                        val alertType = "Low Feed"
+                        val msg = "${matchedIng.name} stock is LOW (${String.format("%.1f", updatedAvail)} kg remaining, reorder level: ${matchedIng.reorder_level} kg)."
+                        val existing = alertDao.getActiveAlertByKeyword(alertType, matchedIng.name)
+                        if (existing == null) {
+                            alertDao.insertAlert(
+                                AlertEntity(
+                                    type = alertType,
+                                    priority = "High",
+                                    message = msg,
+                                    created_date = currentTimeMs
+                                )
+                            )
+                        }
+                    }
+
+                    val isSplit = takeKg < plan.totalFeedKg - 0.01
+                    val noteSuffix = if (isSplit) " [Split stock: ${String.format(java.util.Locale.US, "%.1f", takeKg)}/${String.format(java.util.Locale.US, "%.1f", plan.totalFeedKg)} kg]" else ""
+
+                    feedDao.insertFeedingLog(
+                        FeedingLogEntity(
+                            date = currentTimeMs,
+                            feeding_time = "Daily Ration",
+                            feed_type = matchedIng.name,
+                            quantity_kg = takeKg,
+                            num_pigs = plan.pigCount,
+                            target_scope = "Category",
+                            category = plan.categoryName,
+                            ingredient_id = matchedIng.id,
+                            mixed_batch_id = null,
+                            notes = "Automated daily ration: ${plan.rationPerPigKg} kg/pig (${plan.crudeProtein})$noteSuffix",
+                            cost_per_kg = matchedIng.cost_per_kg,
+                            deducted_kg = takeKg
+                        )
+                    )
+                    remainingToLog = round2(remainingToLog - takeKg)
+                } else {
+                    // No feed stock left to deduct — log unstocked ration cleanly with deducted_kg = 0.0
+                    feedDao.insertFeedingLog(
+                        FeedingLogEntity(
+                            date = currentTimeMs,
+                            feeding_time = "Daily Ration",
+                            feed_type = plan.recommendedFeedType,
+                            quantity_kg = remainingToLog,
+                            num_pigs = plan.pigCount,
+                            target_scope = "Category",
+                            category = plan.categoryName,
+                            ingredient_id = null,
+                            mixed_batch_id = null,
+                            notes = "Automated daily ration: ${plan.rationPerPigKg} kg/pig (No stock available in inventory)",
+                            cost_per_kg = 0.0,
+                            deducted_kg = 0.0
+                        )
+                    )
+                    remainingToLog = 0.0
                 }
             }
         }
 
-        val triggerType = if (isManualTrigger) "Manual 1-Tap" else "Automatic"
-        alertDao.insertAlert(
-            AlertEntity(
-                type = "Daily Feeding Logged",
-                priority = "Low",
-                message = "$triggerType daily feeding completed: ${String.format("%.1f", totalFeedKg)} kg fed to $totalPigs pigs across ${plans.size} categories. Stock deducted.",
-                created_date = currentTimeMs
+        if (emitAlert) {
+            val triggerType = if (isManualTrigger) "Manual 1-Tap" else "Automatic"
+            alertDao.insertAlert(
+                AlertEntity(
+                    type = "Daily Feeding Logged",
+                    priority = "Low",
+                    message = "$triggerType daily feeding completed: ${String.format("%.1f", totalFeedKg)} kg fed to $totalPigs pigs across ${plans.size} categories. Stock deducted.",
+                    created_date = currentTimeMs
+                )
             )
-        )
+        }
 
         return AutoFeedingSummary(
             executed = true,
@@ -778,8 +992,7 @@ object AutoFeedingEngine {
 
     /**
      * Back-log feeding for a specific past date (e.g., missed days).
-     * Uses the current pig herd snapshot since historical counts aren't stored.
-     * Safely replaces any existing auto-feed logs for that date.
+     * Deducts from active mixed batches or raw ingredients and safely replaces any existing auto-feed logs for that date.
      */
     suspend fun executeBacklogFeeding(
         pigDao: PigDao,
@@ -787,19 +1000,162 @@ object AutoFeedingEngine {
         growthStageDao: GrowthStageDao,
         breedingDao: BreedingDao,
         alertDao: AlertDao,
+        mixedBatchDao: MixedBatchDao? = null,
         targetDateMs: Long  // midnight of the target day
-    ): AutoFeedingSummary {
-        // Use noon of the target day as the log timestamp
-        val logTimestamp = targetDateMs + 12 * 60 * 60 * 1000L
-        return executeDailyFeeding(
+    ): AutoFeedingSummary = autoFeedMutex.withLock {
+        val logTimestamp = noonOfDayMs(dayStartMs(targetDateMs))
+        executeDailyFeedingLocked(
             pigDao = pigDao,
             feedDao = feedDao,
             growthStageDao = growthStageDao,
             breedingDao = breedingDao,
             alertDao = alertDao,
+            mixedBatchDao = mixedBatchDao,
             currentTimeMs = logTimestamp,
-            isManualTrigger = true
+            isManualTrigger = true,
+            emitAlert = true
         )
+    }
+
+    /**
+     * Re-runs any past Daily Ration logs that had mixed_batch_id = null and ingredient_id = null
+     * and were not yet processed (deducted_kg == null or created after earliest batch),
+     * so stock is accurately deducted and costs are linked without draining newer batches for older months.
+     */
+    suspend fun resyncUnlinkedDailyLogs(
+        pigDao: PigDao,
+        feedDao: FeedDao,
+        growthStageDao: GrowthStageDao,
+        breedingDao: BreedingDao,
+        alertDao: AlertDao,
+        mixedBatchDao: MixedBatchDao
+    ): Int = autoFeedMutex.withLock {
+        val allBatches = mixedBatchDao.getAllMixedBatchesSync()
+        val earliestBatchDayStart = allBatches.filter { it.remaining_kg > 0.01 }
+            .minOfOrNull { dayStartMs(it.created_date) }
+        val allLogs = feedDao.getAllFeedingLogsSync()
+        val unlinkedDays = allLogs
+            .filter {
+                isAutoLog(it) &&
+                    it.mixed_batch_id == null &&
+                    it.ingredient_id == null &&
+                    it.deducted_kg == null &&
+                    (earliestBatchDayStart == null || dayStartMs(it.date) >= earliestBatchDayStart)
+            }
+            .map { dayStartMs(it.date) }
+            .distinct()
+            .sorted() // oldest first
+
+        var fixedCount = 0
+        for (dayMidnight in unlinkedDays) {
+            val summary = executeDailyFeedingLocked(
+                pigDao = pigDao,
+                feedDao = feedDao,
+                growthStageDao = growthStageDao,
+                breedingDao = breedingDao,
+                alertDao = alertDao,
+                mixedBatchDao = mixedBatchDao,
+                currentTimeMs = noonOfDayMs(dayMidnight),
+                isManualTrigger = true,
+                emitAlert = false,
+                enforceBatchCreatedDate = true
+            )
+            if (summary.executed) fixedCount++
+        }
+        fixedCount
+    }
+
+    /**
+     * Automatically catches up any missed days between lastAutoFeedDateMs (or latest auto log) and today.
+     * Prevents Android WorkManager delays / Doze from skipping days when autoFeedingEnabled is ON.
+     * Respects days where the user already manually logged a Full Herd feeding so they aren't double-fed.
+     * Returns today's midnight timestamp if handled.
+     */
+    suspend fun catchUpMissedAutoFeedings(
+        pigDao: PigDao,
+        feedDao: FeedDao,
+        growthStageDao: GrowthStageDao,
+        breedingDao: BreedingDao,
+        alertDao: AlertDao,
+        mixedBatchDao: MixedBatchDao,
+        lastAutoFeedDateMs: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long = autoFeedMutex.withLock {
+        val todayMidnight = dayStartMs(nowMs)
+        val activePigs = pigDao.getActivePigsSync()
+        if (activePigs.isEmpty()) return@withLock todayMidnight
+
+        val minAnchorCal = Calendar.getInstance().apply {
+            timeInMillis = todayMidnight
+            add(Calendar.DAY_OF_YEAR, -30)
+        }
+        val earliestAllowedDay = minAnchorCal.timeInMillis
+
+        val startDay = if (lastAutoFeedDateMs > 0L) {
+            val cal = Calendar.getInstance().apply {
+                timeInMillis = dayStartMs(lastAutoFeedDateMs)
+                add(Calendar.DAY_OF_YEAR, 1)
+            }
+            maxOf(cal.timeInMillis, earliestAllowedDay)
+        } else {
+            val latestAutoLog = feedDao.getAllFeedingLogsSync().filter { isAutoLog(it) }.maxOfOrNull { it.date }
+            if (latestAutoLog != null) {
+                val cal = Calendar.getInstance().apply {
+                    timeInMillis = dayStartMs(latestAutoLog)
+                    add(Calendar.DAY_OF_YEAR, 1)
+                }
+                maxOf(cal.timeInMillis, earliestAllowedDay)
+            } else {
+                todayMidnight
+            }
+        }
+
+        var caughtUpPastDays = 0
+        var totalCatchUpKg = 0.0
+
+        val cursor = Calendar.getInstance().apply { timeInMillis = startDay }
+        while (cursor.timeInMillis <= todayMidnight) {
+            val dayStart = cursor.timeInMillis
+            val (_, dayEnd) = dayBoundsMs(dayStart)
+            val dayLogs = feedDao.getFeedingLogsBetween(dayStart, dayEnd)
+            val alreadyFedAutoOrFullHerd = dayLogs.any {
+                isAutoLog(it) || it.target_scope.equals("Full Herd", ignoreCase = true)
+            }
+            if (!alreadyFedAutoOrFullHerd) {
+                val isToday = (dayStart == todayMidnight)
+                val ts = if (isToday) nowMs else noonOfDayMs(dayStart)
+                val summary = executeDailyFeedingLocked(
+                    pigDao = pigDao,
+                    feedDao = feedDao,
+                    growthStageDao = growthStageDao,
+                    breedingDao = breedingDao,
+                    alertDao = alertDao,
+                    mixedBatchDao = mixedBatchDao,
+                    currentTimeMs = ts,
+                    isManualTrigger = false,
+                    emitAlert = isToday,
+                    enforceBatchCreatedDate = true
+                )
+                if (summary.executed && !isToday) {
+                    caughtUpPastDays++
+                    totalCatchUpKg += summary.totalFeedKg
+                }
+            }
+            cursor.add(Calendar.DAY_OF_YEAR, 1)
+        }
+
+        if (caughtUpPastDays > 0) {
+            alertDao.insertAlert(
+                AlertEntity(
+                    type = "Daily Feeding Logged",
+                    priority = "Low",
+                    message = "Auto-Feed caught up $caughtUpPastDays missed day(s) (${String.format("%.1f", totalCatchUpKg)} kg total) and deducted stock.",
+                    created_date = nowMs
+                )
+            )
+        }
+
+        todayMidnight
     }
 }
 
