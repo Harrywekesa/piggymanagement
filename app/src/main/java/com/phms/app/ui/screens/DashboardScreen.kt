@@ -645,25 +645,31 @@ fun DashboardScreen(viewModel: MainViewModel, navController: NavController) {
                         }
                         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text("Health & Meds: KSh ${pnl?.healthCost?.toInt() ?: 0}", color = Color(0xFFE57373), fontSize = 11.sp)
-                            Text("Overheads: KSh ${pnl?.overheadsCost?.toInt() ?: 0}", color = Color(0xFFE57373), fontSize = 11.sp)
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                modifier = Modifier.clickable { navController.navigate("expenses") }
-                            ) {
+                            Text("Building & Inputs: KSh ${((pnl?.buildingMaterialsCost ?: 0.0) + (pnl?.inputMaterialsCost ?: 0.0)).toInt()}", color = Color(0xFFFFB74D), fontSize = 11.sp)
+                            Text("Labor & Ops: KSh ${(pnl?.operationalOverheadsCost ?: 0.0).toInt()}", color = Color(0xFFE57373), fontSize = 11.sp)
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFF1A3E22).copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, Color(0xFF4CAF50).copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth().clickable { navController.navigate("expenses") }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = Color(0xFF81C784), modifier = Modifier.size(15.dp))
                                 Text(
-                                    "Manage Expenses",
-                                    color = Color(0xFF4CAF50),
+                                    "Log Building Materials, Nipple Drinkers & Expenses",
+                                    color = Color(0xFF81C784),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold
                                 )
-                                Icon(
-                                    Icons.Default.ChevronRight,
-                                    contentDescription = null,
-                                    tint = Color(0xFF4CAF50),
-                                    modifier = Modifier.size(14.dp)
-                                )
                             }
+                            Icon(Icons.Default.ChevronRight, contentDescription = null, tint = Color(0xFF81C784), modifier = Modifier.size(15.dp))
                         }
                     }
                 }
@@ -674,11 +680,19 @@ fun DashboardScreen(viewModel: MainViewModel, navController: NavController) {
         item {
             Text("Quick Actions", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
             Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DashQuickAction("Pigs", Icons.Default.Pets, Color(0xFF81C784), Color(0xFF1A3E22), { navController.navigate("pigs") }, Modifier.weight(1f))
-                DashQuickAction("Feed", Icons.Default.Grass, Color(0xFFFFD54F), Color(0xFF3E3A1A), { navController.navigate("feed") }, Modifier.weight(1f))
-                DashQuickAction("Health", Icons.Default.LocalHospital, Color(0xFFE57373), Color(0xFF3E1A1A), { navController.navigate("health") }, Modifier.weight(1f))
-                DashQuickAction("Market", Icons.Default.ShoppingCart, Color(0xFFFFB74D), Color(0xFF3E2D1A), { navController.navigate("market") }, Modifier.weight(1f))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DashQuickAction("Pigs", Icons.Default.Pets, Color(0xFF81C784), Color(0xFF1A3E22), { navController.navigate("pigs") }, Modifier.weight(1f))
+                    DashQuickAction("Feed", Icons.Default.Grass, Color(0xFFFFD54F), Color(0xFF3E3A1A), { navController.navigate("feed") }, Modifier.weight(1f))
+                    DashQuickAction("Health", Icons.Default.LocalHospital, Color(0xFFE57373), Color(0xFF3E1A1A), { navController.navigate("health") }, Modifier.weight(1f))
+                    DashQuickAction("Market", Icons.Default.ShoppingCart, Color(0xFFFFB74D), Color(0xFF3E2D1A), { navController.navigate("market") }, Modifier.weight(1f))
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DashQuickAction("Expenses", Icons.Default.AccountBalanceWallet, Color(0xFF4DD0E1), Color(0xFF132D33), { navController.navigate("expenses") }, Modifier.weight(1f))
+                    DashQuickAction("Breeding", Icons.Default.Favorite, Color(0xFFF06292), Color(0xFF3E1A2B), { navController.navigate("breeding") }, Modifier.weight(1f))
+                    DashQuickAction("Reports", Icons.Default.BarChart, Color(0xFF64B5F6), Color(0xFF1A2B3E), { navController.navigate("reports") }, Modifier.weight(1f))
+                    DashQuickAction("Guide", Icons.Default.School, Color(0xFF81C784), Color(0xFF1B3A1B), { navController.navigate("help_center") }, Modifier.weight(1f))
+                }
             }
         }
 

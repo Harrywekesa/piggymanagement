@@ -652,8 +652,9 @@ class PHMSRepository(val db: AppDatabase) {
         }
     }
 
-    // Expense Logging
+    // Expense Logging & Editing
     suspend fun logExpense(expense: ExpenseEntity) = expenseDao.insertExpense(expense)
+    suspend fun updateExpense(expense: ExpenseEntity) = expenseDao.updateExpense(expense)
 
     // Complete Sale Recording with Buyer Details
     suspend fun recordSaleWithBuyer(

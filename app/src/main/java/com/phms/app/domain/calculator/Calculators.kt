@@ -208,7 +208,10 @@ data class PnLSummary(
     val activePigCount: Int,
     val costPerPig: Double,
     val pigPurchasesCost: Double = 0.0,
-    val overheadsCost: Double = 0.0
+    val overheadsCost: Double = 0.0,
+    val buildingMaterialsCost: Double = 0.0,
+    val inputMaterialsCost: Double = 0.0,
+    val operationalOverheadsCost: Double = 0.0
 )
 
 object PnLCalculator {
@@ -358,16 +361,27 @@ object PnLCalculator {
 
         val pigPurchasesCost = loggedPurchaseExpenses + unloggedPigPurchaseCost
 
-        // Other operational expenses (equipment, labor, utilities, transport, misc)
-        val overheadsCost = allExpenses
+        // Other operational, building, input & equipment expenses
+        val overheadExpenses = allExpenses.filter {
+            it.date in startDateMs..endDateMs &&
+                !it.category.equals("Feed", ignoreCase = true) &&
+                !isHealthExpenseCategory(it.category) &&
+                !it.category.equals("Purchase", ignoreCase = true) &&
+                !it.category.equals("Pig Purchase", ignoreCase = true)
+        }
+        val buildingMaterialsCost = overheadExpenses
+            .filter { FarmExpenseCatalog.isBuildingCategory(it.category) }
+            .sumOf { it.amount }
+        val inputMaterialsCost = overheadExpenses
+            .filter { FarmExpenseCatalog.isInputOrEquipmentCategory(it.category) }
+            .sumOf { it.amount }
+        val operationalOverheadsCost = overheadExpenses
             .filter {
-                it.date in startDateMs..endDateMs &&
-                    !it.category.equals("Feed", ignoreCase = true) &&
-                    !isHealthExpenseCategory(it.category) &&
-                    !it.category.equals("Purchase", ignoreCase = true) &&
-                    !it.category.equals("Pig Purchase", ignoreCase = true)
+                !FarmExpenseCatalog.isBuildingCategory(it.category) &&
+                    !FarmExpenseCatalog.isInputOrEquipmentCategory(it.category)
             }
             .sumOf { it.amount }
+        val overheadsCost = buildingMaterialsCost + inputMaterialsCost + operationalOverheadsCost
 
         val otherExpensesCost = pigPurchasesCost + overheadsCost
         val netProfit = totalRevenue - (feedCost + healthCost + otherExpensesCost)
@@ -387,7 +401,10 @@ object PnLCalculator {
             activePigCount = activeCount,
             costPerPig = costPerPig,
             pigPurchasesCost = pigPurchasesCost,
-            overheadsCost = overheadsCost
+            overheadsCost = overheadsCost,
+            buildingMaterialsCost = buildingMaterialsCost,
+            inputMaterialsCost = inputMaterialsCost,
+            operationalOverheadsCost = operationalOverheadsCost
         )
     }
 }

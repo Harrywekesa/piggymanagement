@@ -134,13 +134,13 @@ fun MoreScreen(navController: NavController) {
                 }
                 Column(Modifier.weight(1f)) {
                     Text(
-                        text = "Expenses & Financial Ledger",
+                        text = "Expenses & Farm Inputs",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp
                     )
                     Text(
-                        text = "Record expenses & inspect pig purchases, feed, medication & net P&L",
+                        text = "Building materials, nipple drinkers, equipment, feed & net P&L",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 11.5.sp
                     )

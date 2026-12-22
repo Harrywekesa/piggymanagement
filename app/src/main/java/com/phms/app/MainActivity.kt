@@ -111,11 +111,11 @@ val primaryNavItems = listOf(
     NavItem("more", "More", Icons.Default.GridView)
 )
 
-val MORE_SUB_ROUTES = setOf("health", "breeding", "market", "reports", "settings", "sale_flow", "educate")
+val MORE_SUB_ROUTES = setOf("health", "breeding", "market", "reports", "settings", "sale_flow", "educate", "expenses")
 
 fun isMoreSubRoute(route: String?): Boolean {
     if (route == null) return false
-    return route in MORE_SUB_ROUTES || route.startsWith("help_center") || route.startsWith("health")
+    return route in MORE_SUB_ROUTES || route.startsWith("help_center") || route.startsWith("health") || route.startsWith("expenses")
 }
 
 val TOP_LEVEL_ROUTES = setOf(
@@ -175,7 +175,8 @@ fun PHMSApp(
     )
     val showHeader = currentRoute != null && currentRoute != "onboarding" && currentRoute != "splash" && !currentRoute.startsWith("pig_detail") &&
             !currentRoute.startsWith("add_edit_pig") && !currentRoute.startsWith("sale_flow") &&
-            !currentRoute.startsWith("help_center") && !currentRoute.startsWith("educate")
+            !currentRoute.startsWith("help_center") && !currentRoute.startsWith("educate") &&
+            !currentRoute.startsWith("expenses")
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -280,8 +281,14 @@ fun PHMSApp(
             composable("market") {
                 MarketScreen(viewModel, onStartSale = { navController.navigate("sale_flow") })
             }
-            composable("reports") { ReportsHubScreen(viewModel) }
-            composable("expenses") { ExpensesScreen(viewModel, navController) }
+            composable("reports") { ReportsHubScreen(viewModel, navController) }
+            composable(
+                route = "expenses?category={category}",
+                arguments = listOf(navArgument("category") { type = NavType.StringType; defaultValue = "" })
+            ) { backStack ->
+                val initialCategory = backStack.arguments?.getString("category")?.takeIf { it.isNotBlank() }
+                ExpensesScreen(viewModel = viewModel, navController = navController, initialCategory = initialCategory)
+            }
             composable("settings") { SettingsScreen(viewModel) }
             composable("educate") {
                 FarmGuideScreen(viewModel = viewModel, navController = navController, initialTab = 1)

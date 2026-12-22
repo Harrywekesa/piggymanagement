@@ -882,19 +882,34 @@ class MainViewModel(
         }
     }
 
-    fun logExpense(category: String, amount: Double, scope: String, targetId: String?, payee: String, notes: String?) {
+    fun logExpense(
+        category: String,
+        amount: Double,
+        scope: String,
+        targetId: String?,
+        payee: String,
+        notes: String?,
+        dateMs: Long = System.currentTimeMillis()
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.logExpense(
                 ExpenseEntity(
                     category = category,
                     amount = amount,
-                    date = System.currentTimeMillis(),
+                    date = dateMs,
                     target_scope = scope,
                     target_id = targetId,
                     payee = payee,
                     notes = notes
                 )
             )
+            loadPnL()
+        }
+    }
+
+    fun updateExpense(expense: ExpenseEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.updateExpense(expense)
             loadPnL()
         }
     }

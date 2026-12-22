@@ -81,7 +81,9 @@ object PdfReportGenerator {
             appendLine("• Pig Purchases & Transport: -KSh ${pnl?.pigPurchasesCost?.toInt() ?: 0}")
             appendLine("• Feed Expenses: -KSh ${pnl?.feedCost?.toInt() ?: 0}")
             appendLine("• Health & Vet: -KSh ${pnl?.healthCost?.toInt() ?: 0}")
-            appendLine("• Overheads & Labor: -KSh ${pnl?.overheadsCost?.toInt() ?: 0}")
+            appendLine("• Building & Housing Materials: -KSh ${pnl?.buildingMaterialsCost?.toInt() ?: 0}")
+            appendLine("• Input Materials & Equipment: -KSh ${pnl?.inputMaterialsCost?.toInt() ?: 0}")
+            appendLine("• Labor, Repairs & Utilities: -KSh ${pnl?.operationalOverheadsCost?.toInt() ?: 0}")
             val net = pnl?.netProfit?.toInt() ?: 0
             val profitIcon = if (net >= 0) "✅" else "⚠️"
             appendLine("• NET PROFIT/LOSS: $profitIcon KSh $net")
@@ -177,7 +179,9 @@ object PdfReportGenerator {
         drawTableRow("Pig Purchases & Transport", "- KSh ${pnl?.pigPurchasesCost?.toInt() ?: 0}", isPositive = false)
         drawTableRow("Feed Procurement & Ingredients", "- KSh ${pnl?.feedCost?.toInt() ?: 0}", isPositive = false)
         drawTableRow("Veterinary & Medication Expenses", "- KSh ${pnl?.healthCost?.toInt() ?: 0}", isPositive = false)
-        drawTableRow("Labor, Utilities & Overheads", "- KSh ${pnl?.overheadsCost?.toInt() ?: 0}", isPositive = false)
+        drawTableRow("Building & Housing Materials", "- KSh ${pnl?.buildingMaterialsCost?.toInt() ?: 0}", isPositive = false)
+        drawTableRow("Input Materials & Equipment", "- KSh ${pnl?.inputMaterialsCost?.toInt() ?: 0}", isPositive = false)
+        drawTableRow("Labor, Repairs & Operations", "- KSh ${pnl?.operationalOverheadsCost?.toInt() ?: 0}", isPositive = false)
         val net = pnl?.netProfit?.toInt() ?: 0
         drawTableRow("NET OPERATING PROFIT / LOSS", "KSh $net", isBold = true, isPositive = net >= 0)
 

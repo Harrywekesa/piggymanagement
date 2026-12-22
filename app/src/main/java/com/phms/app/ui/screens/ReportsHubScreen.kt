@@ -21,6 +21,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.navigation.NavController
+import com.phms.app.domain.calculator.FarmExpenseCatalog
 import com.phms.app.domain.calculator.FeedCalculator
 import com.phms.app.ui.viewmodel.MainViewModel
 import java.text.SimpleDateFormat
@@ -31,9 +33,10 @@ import java.util.concurrent.TimeUnit
 // REPORTS SCREEN — FILTERABLE & SEARCHABLE
 // ─────────────────────────────────────────────────────────────────────────────
 @Composable
-fun ReportsHubScreen(viewModel: MainViewModel) {
+fun ReportsHubScreen(viewModel: MainViewModel, navController: NavController? = null) {
     val report by viewModel.comprehensiveReport.collectAsState()
     val sales by viewModel.sales.collectAsState()
+    val expenses by viewModel.expenses.collectAsState()
     val buyers by viewModel.buyers.collectAsState()
     val farmSettings by viewModel.farmSettings.collectAsState()
     val farmName = farmSettings?.farmName?.ifBlank { "Harry's Pig Farm" } ?: "Harry's Pig Farm"
@@ -50,8 +53,8 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
 
     val dateFormat = SimpleDateFormat("d MMM yyyy", Locale.getDefault())
 
-    // Update range startMs based on preset selection
-    LaunchedEffect(selectedRange) {
+    // Update range startMs based on preset selection (and refresh when expenses change)
+    LaunchedEffect(selectedRange, expenses.size) {
         val currentNow = System.currentTimeMillis()
         endMs = currentNow
         startMs = when (selectedRange) {
@@ -65,6 +68,20 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
             else -> startMs
         }
         viewModel.loadComprehensiveReport(startMs, endMs, selectedRange)
+    }
+
+    val filteredOverheadExpenses = remember(expenses, startMs, endMs, searchQuery) {
+        expenses.filter { exp ->
+            val isOverhead = !exp.category.equals("Feed", true) &&
+                !exp.category.contains("Health", true) &&
+                !exp.category.equals("Medication", true) &&
+                !exp.category.equals("Purchase", true) &&
+                !exp.category.equals("Pig Purchase", true)
+            isOverhead && exp.date in startMs..endMs && (searchQuery.isEmpty() ||
+                exp.category.contains(searchQuery, true) ||
+                exp.notes.orEmpty().contains(searchQuery, true) ||
+                exp.payee.contains(searchQuery, true))
+        }
     }
 
     val filteredSales = sales.filter { s ->
@@ -200,7 +217,9 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
                                 PnLRow("Pig Purchases & Transport", "- KSh ${r?.pnl?.pigPurchasesCost?.toInt() ?: 0}", positive = false)
                                 PnLRow("Feed Expenses", "- KSh ${r?.pnl?.feedCost?.toInt() ?: 0}", positive = false)
                                 PnLRow("Health & Vet Medications", "- KSh ${r?.pnl?.healthCost?.toInt() ?: 0}", positive = false)
-                                PnLRow("Labor & Other Overheads", "- KSh ${r?.pnl?.overheadsCost?.toInt() ?: 0}", positive = false)
+                                PnLRow("Building & Housing Materials", "- KSh ${r?.pnl?.buildingMaterialsCost?.toInt() ?: 0}", positive = false)
+                                PnLRow("Input Materials & Equipment", "- KSh ${r?.pnl?.inputMaterialsCost?.toInt() ?: 0}", positive = false)
+                                PnLRow("Labor, Repairs & Operations", "- KSh ${r?.pnl?.operationalOverheadsCost?.toInt() ?: 0}", positive = false)
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text("NET PROFIT / LOSS", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 15.sp)
@@ -209,6 +228,58 @@ fun ReportsHubScreen(viewModel: MainViewModel) {
                                         color = if ((r?.pnl?.netProfit ?: 0.0) >= 0) Color(0xFF4CAF50) else Color(0xFFFF5252),
                                         fontWeight = FontWeight.Bold, fontSize = 18.sp
                                     )
+                                }
+                                if (navController != null) {
+                                    OutlinedButton(
+                                        onClick = { navController.navigate("expenses") },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        border = BorderStroke(1.dp, Color(0xFF4CAF50)),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Icon(Icons.Default.Add, null, tint = Color(0xFF4CAF50), modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Record Building / Input Expense", color = Color(0xFF4CAF50), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Text("Building, Input & Overhead Expenses (${filteredOverheadExpenses.size})", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    }
+                    if (filteredOverheadExpenses.isEmpty()) {
+                        item {
+                            Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+                                Text("No building, input, or overhead expenses in this period.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                            }
+                        }
+                    } else {
+                        items(filteredOverheadExpenses.take(15)) { exp ->
+                            val accent = when {
+                                FarmExpenseCatalog.isBuildingCategory(exp.category) -> Color(0xFFFFB74D)
+                                FarmExpenseCatalog.isInputOrEquipmentCategory(exp.category) -> Color(0xFF4DD0E1)
+                                else -> Color(0xFF64B5F6)
+                            }
+                            Card(
+                                Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            ) {
+                                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(exp.category, color = accent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                        Text(exp.notes?.ifBlank { exp.payee } ?: exp.payee, color = MaterialTheme.colorScheme.onSurface, fontSize = 12.5.sp)
+                                        Text(
+                                            buildString {
+                                                append(dateFormat.format(Date(exp.date)))
+                                                if (!exp.target_id.isNullOrBlank()) append(" • ${exp.target_id}")
+                                            },
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontSize = 10.sp
+                                        )
+                                    }
+                                    Text("- KSh ${exp.amount.toInt()}", color = Color(0xFFE57373), fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                 }
                             }
                         }

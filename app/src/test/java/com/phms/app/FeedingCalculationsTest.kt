@@ -787,4 +787,34 @@ class FeedingCalculationsTest {
         assertEquals(1850.0, summaryBorn.totalFeedCost, 0.01)
         assertEquals(13150.0, summaryBorn.projectedProfit, 0.01)
     }
+
+    @Test
+    fun pnlCalculator_separatesBuildingMaterialsInputMaterialsAndOpsOverheads() = runBlocking {
+        val d1 = dayMidnight(5) + 10 * 3600000L
+        val d2 = dayMidnight(2) + 10 * 3600000L
+
+        val pigDao = FakePigDao(mutableListOf(
+            PigEntity(id = 1, tag_number = "p1", breed = "LW", sex = "F", birth_date = dayMidnight(90), source = "Born", pen_id = 1, batch_id = null, current_stage_id = 3)
+        ))
+        val feedDao = FakeFeedDao()
+        val healthDao = FakeHealthDao()
+        val marketDao = FakeMarketDao(mutableListOf(
+            SaleEntity(id = 1, buyer_id = 1, date = d2, pig_ids_json = "[9]", total_weight = 100.0, price_per_kg = 300.0, total_amount = 30000.0, payment_status = "Paid")
+        ))
+        val expenseDao = FakeExpenseDao(mutableListOf(
+            ExpenseEntity(id = 1, category = "Building Materials", amount = 4500.0, date = d1, target_scope = "Pig House / Pen", target_id = "Main Pig House", payee = "Kitale Hardware", notes = "Cement (50kg Bag) (6 bags @ KSh 750)"),
+            ExpenseEntity(id = 2, category = "Housing", amount = 3200.0, date = d1, target_scope = "Pig House / Pen", target_id = "Pen B2", payee = "Timber Yard", notes = "Timber 4x2"),
+            ExpenseEntity(id = 3, category = "Input Materials", amount = 2800.0, date = d2, target_scope = "Pig House / Pen", target_id = "Grower Pen", payee = "Agrovet", notes = "Nipple Drinkers (8 pcs @ KSh 350)"),
+            ExpenseEntity(id = 4, category = "Equipment", amount = 1200.0, date = d2, target_scope = "Herd", payee = "Agrovet", notes = "Creep Feeder"),
+            ExpenseEntity(id = 5, category = "Repairs & Maintenance", amount = 600.0, date = d2, target_scope = "Pig House / Pen", payee = "Welder", notes = "Gate latch repair"),
+            ExpenseEntity(id = 6, category = "Labor", amount = 1000.0, date = d2, target_scope = "Herd", payee = "Attendant", notes = "Daily care")
+        ))
+
+        val pnl = PnLCalculator.computePnL(dayMidnight(10), feedDao, healthDao, marketDao, pigDao, expenseDao)
+        assertEquals(7700.0, pnl.buildingMaterialsCost, 0.01) // 4500 Building Materials + 3200 Housing
+        assertEquals(4000.0, pnl.inputMaterialsCost, 0.01)    // 2800 Input Materials + 1200 Equipment
+        assertEquals(1600.0, pnl.operationalOverheadsCost, 0.01) // 600 Repairs + 1000 Labor
+        assertEquals(13300.0, pnl.overheadsCost, 0.01)
+        assertEquals(16700.0, pnl.netProfit, 0.01) // 30000 - 13300
+    }
 }
