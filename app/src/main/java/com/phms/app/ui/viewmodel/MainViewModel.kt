@@ -448,8 +448,13 @@ class MainViewModel(
 
     fun seedDemoData(onComplete: () -> Unit) {
         viewModelScope.launch {
-            repository.seedDemoData()
+            withContext(Dispatchers.IO) {
+                savePreDemoSafetySnapshotIfNeeded()
+                repository.seedDemoData()
+            }
+            loadTodayFeedingStatus()
             loadPnL()
+            loadFarrowingRecords()
             onComplete()
         }
     }
@@ -977,7 +982,7 @@ class MainViewModel(
         }
     }
 
-    fun clearAllBuyers(wipeCloud: Boolean = true) {
+    fun clearAllBuyers(wipeCloud: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.marketDao.deleteAllBuyers()
             if (wipeCloud) {
@@ -1395,14 +1400,24 @@ class MainViewModel(
 
     fun exportBackup(context: Context, uri: Uri) {
         viewModelScope.launch {
-            val result = repository.exportBackup(context, uri)
+            val result = repository.exportBackup(context, uri, settingsRepository)
             _backupStatus.value = result
         }
     }
 
     fun importBackup(context: Context, uri: Uri) {
         viewModelScope.launch {
-            val result = repository.importBackup(context, uri)
+            val result = repository.importBackup(context, uri, settingsRepository)
+            if (result is BackupResult.Success) {
+                _selectedPig.value = null
+                _selectedPigWeights.value = emptyList()
+                _selectedPigHealth.value = emptyList()
+                _selectedPigStageHistory.value = emptyList()
+                _isWithdrawalActive.value = false
+                loadTodayFeedingStatus()
+                loadPnL()
+                loadFarrowingRecords()
+            }
             _backupStatus.value = result
         }
     }
@@ -1414,7 +1429,11 @@ class MainViewModel(
     // Auto-backup silently on app open (rolling 7 copies to Downloads/PHMS_Backups/)
     fun performAutoBackup(context: Context) {
         viewModelScope.launch(Dispatchers.IO) {
-            com.phms.app.data.backup.BackupManager.performAutoBackup(context, repository.db)
+            com.phms.app.data.backup.BackupManager.performAutoBackup(
+                context = context,
+                db = repository.db,
+                settingsRepository = settingsRepository
+            )
             // Silent — no UI update on success
         }
     }
@@ -1422,7 +1441,11 @@ class MainViewModel(
     // Share backup file via Android share sheet → user picks Google Drive, WhatsApp, etc.
     fun shareBackupFile(context: Context) {
         viewModelScope.launch(Dispatchers.IO) {
-            val result = com.phms.app.data.backup.BackupManager.shareBackupFile(context, repository.db)
+            val result = com.phms.app.data.backup.BackupManager.shareBackupFile(
+                context = context,
+                db = repository.db,
+                settingsRepository = settingsRepository
+            )
             _backupStatus.value = result
         }
     }
@@ -1430,24 +1453,62 @@ class MainViewModel(
     // Email backup — opens email client with backup file attached
     fun emailBackup(context: Context) {
         viewModelScope.launch(Dispatchers.IO) {
-            val result = com.phms.app.data.backup.BackupManager.emailBackup(context, repository.db)
+            val result = com.phms.app.data.backup.BackupManager.emailBackup(
+                context = context,
+                db = repository.db,
+                settingsRepository = settingsRepository
+            )
             _backupStatus.value = result
+        }
+    }
+
+    private suspend fun savePreDemoSafetySnapshotIfNeeded() {
+        val ctx = appContext ?: return
+        val hasAnyData = repository.pigDao.getAllPigsSync().isNotEmpty() ||
+            repository.feedDao.getAllIngredientsSync().isNotEmpty() ||
+            repository.mixedBatchDao.getAllMixedBatchesSync().isNotEmpty() ||
+            repository.expenseDao.getAllExpensesSync().isNotEmpty()
+        if (hasAnyData) {
+            com.phms.app.data.backup.BackupManager.performPreDemoBackup(
+                context = ctx,
+                db = repository.db,
+                settingsRepository = settingsRepository
+            )
         }
     }
 
     // Demo Data & Farm Data Reset
     fun loadDemoFarm(onComplete: () -> Unit = {}) {
         viewModelScope.launch {
-            repository.seedDemoData()
+            withContext(Dispatchers.IO) {
+                savePreDemoSafetySnapshotIfNeeded()
+                repository.seedDemoData()
+            }
+            _selectedPig.value = null
+            _selectedPigWeights.value = emptyList()
+            _selectedPigHealth.value = emptyList()
+            _selectedPigStageHistory.value = emptyList()
+            _isWithdrawalActive.value = false
+            loadTodayFeedingStatus()
+            loadPnL()
+            loadFarrowingRecords()
             onComplete()
         }
     }
 
     fun resetFarmData(onComplete: () -> Unit = {}) {
         viewModelScope.launch {
-            repository.resetFarmData()
-            // Community buyers will repopulate on next app launch via seedCommunityBuyersIfNeeded()
-            // Do NOT re-seed here — the directory should be empty immediately after reset
+            withContext(Dispatchers.IO) {
+                repository.resetFarmData()
+            }
+            _selectedPig.value = null
+            _selectedPigWeights.value = emptyList()
+            _selectedPigHealth.value = emptyList()
+            _selectedPigStageHistory.value = emptyList()
+            _isWithdrawalActive.value = false
+            loadTodayFeedingStatus()
+            loadPnL()
+            loadFarrowingRecords()
             onComplete()
         }
     }

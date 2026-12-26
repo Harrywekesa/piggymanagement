@@ -730,29 +730,36 @@ class PHMSRepository(val db: AppDatabase) {
     suspend fun promotePig(pigId: Long, newStageId: Long, newPenId: Long?) = promotionEngine.promotePig(pigId, newStageId, newPenId)
     suspend fun undoPromotion(historyId: Long) = promotionEngine.undoPromotion(historyId)
 
-    // Seed Demo Data
+    // Seed Demo Data cleanly into empty database so demo IDs never collide with real herd records
     suspend fun seedDemoData() {
+        resetFarmData()
         com.phms.app.data.seed.DemoDataSeeder.seedDatabase(db)
     }
 
-    // Reset Farm Data (clears active herd, records, and personal buyers; preserves growth stages + community directory)
+    // Reset Farm Data (clears ALL user herd/feed/health/breeding/market/finance records; preserves growth stages)
     suspend fun resetFarmData() = withContext(Dispatchers.IO) {
         db.withTransaction {
             pigDao.deleteAllWeightRecords()
             feedDao.deleteAllFeedingLogs()
             feedDao.deleteAllFeedPurchases()
-            feedDao.deleteAllIngredients()   // clear feed inventory stock
-            feedDao.deleteAllFormulas()      // clear custom feed formulas
+            feedDao.deleteAllIngredients()
+            feedDao.deleteAllFormulas()
+            mixedBatchDao.deleteAllMixedBatches()
             healthDao.deleteAllHealthEvents()
+            healthDao.deleteAllSymptoms()
+            healthDao.deleteAllQuarantines()
             breedingDao.deleteAllBreedingEvents()
             breedingDao.deleteAllPregnancies()
             breedingDao.deleteAllFarrowingRecords()
             breedingDao.deleteAllWeaningRecords()
             breedingDao.deleteAllGiltHeatRecords()
             marketDao.deleteAllSales()
-            marketDao.deleteAllBuyers()      // wipe all buyers; community ones re-seeded below
+            marketDao.deleteAllBuyers()
             expenseDao.deleteAllExpenses()
             alertDao.deleteAllAlerts()
+            growthStageDao.deleteAllStageHistory()
+            growthStageDao.deleteAllOccupancyHistory()
+            growthStageDao.deleteAllGrowthTargets()
             pigDao.deleteAllPigs()
             batchDao.deleteAllBatches()
             penDao.deleteAllPens()
@@ -801,12 +808,20 @@ class PHMSRepository(val db: AppDatabase) {
     }
 
     // Backup & Restore
-    suspend fun exportBackup(context: Context, uri: Uri): BackupResult {
-        return BackupManager.exportToUri(context, db, uri)
+    suspend fun exportBackup(
+        context: Context,
+        uri: Uri,
+        settingsRepository: com.phms.app.data.repository.SettingsRepository? = null
+    ): BackupResult {
+        return BackupManager.exportToUri(context, db, uri, settingsRepository)
     }
 
-    suspend fun importBackup(context: Context, uri: Uri): BackupResult {
-        return BackupManager.importFromUri(context, db, uri)
+    suspend fun importBackup(
+        context: Context,
+        uri: Uri,
+        settingsRepository: com.phms.app.data.repository.SettingsRepository? = null
+    ): BackupResult {
+        return BackupManager.importFromUri(context, db, uri, settingsRepository)
     }
 }
 

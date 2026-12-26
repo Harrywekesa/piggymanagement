@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <external-files-path name="pig_photos" path="Pictures/" />
+    <files-path name="pig_photos_internal" path="pig_photos/" />
     <cache-path name="cache" path="." />
     <cache-path name="backups" path="backups/" />
 </paths>

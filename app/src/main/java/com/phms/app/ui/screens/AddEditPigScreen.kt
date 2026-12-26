@@ -143,15 +143,28 @@ fun AddEditPigScreen(pigId: Long, viewModel: MainViewModel, navController: NavCo
 
     val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            photoUri = uri
-            photoPath = uri.toString()
+            val persistedUri = try {
+                val photoDir = java.io.File(context.filesDir, "pig_photos").apply { mkdirs() }
+                val destFile = java.io.File(photoDir, "pig_gal_${System.currentTimeMillis()}.jpg")
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    java.io.FileOutputStream(destFile).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                if (destFile.exists() && destFile.length() > 0L) Uri.fromFile(destFile) else uri
+            } catch (_: Exception) {
+                uri
+            }
+            photoUri = persistedUri
+            photoPath = persistedUri.toString()
         }
     }
 
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
         if (bitmap != null) {
             try {
-                val file = java.io.File(context.cacheDir, "pig_cam_${System.currentTimeMillis()}.jpg")
+                val photoDir = java.io.File(context.filesDir, "pig_photos").apply { mkdirs() }
+                val file = java.io.File(photoDir, "pig_photo_${System.currentTimeMillis()}.jpg")
                 val stream = java.io.FileOutputStream(file)
                 bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, stream)
                 stream.flush()

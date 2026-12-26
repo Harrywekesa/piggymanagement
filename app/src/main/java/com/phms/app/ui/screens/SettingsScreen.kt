@@ -35,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phms.app.data.backup.BackupResult
@@ -122,32 +123,61 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 if (!isEditingFarmProfile) {
                     // View Mode: Read-only info card
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Column {
-                                Text(farmSettings.farmName.ifBlank { "My Pig Farm" }, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                                Text("Owner: ${farmSettings.farmerName.ifBlank { "Farmer" }}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp)
+                            ) {
+                                Text(
+                                    farmSettings.farmName.ifBlank { "My Pig Farm" },
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "Owner: ${farmSettings.farmerName.ifBlank { "Farmer" }}",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                             OutlinedButton(
                                 onClick = { isEditingFarmProfile = true },
                                 border = BorderStroke(1.dp, Color(0xFF4CAF50)),
-                                shape = RoundedCornerShape(8.dp)
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                             ) {
                                 Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Edit Profile", color = Color(0xFF4CAF50), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Edit Profile", color = Color(0xFF4CAF50), fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             }
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(Icons.Default.LocationOn, contentDescription = null, tint = Color(0xFF81C784), modifier = Modifier.size(14.dp))
-                            Text("Location: ${if (farmSettings.farmLocation.isNotBlank()) farmSettings.farmLocation else "$farmWard, $farmSubCounty, $farmCounty"}", color = Color(0xFF81C784), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                "Location: ${if (farmSettings.farmLocation.isNotBlank()) farmSettings.farmLocation else "$farmWard, $farmSubCounty, $farmCounty"}",
+                                color = Color(0xFF81C784),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         Text("Currency: ${farmSettings.currencySymbol}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                     }
                 } else {
                     // Edit Mode: Form inputs with LocationSelector
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        FormField("Farm Name *", farmName, { farmName = it })
+                        FormField("Farm Name *", farmName, { farmName = it.take(50) })
                         FormField("Farmer's Name *", farmerName, { farmerName = it })
 
                         Text("Farm Administrative Location (Kenya)", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -579,7 +609,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
             title = { Text("Load Sample Demo Herd?", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "This will populate your database with 35 realistic pigs across all stages, 5 pens, breeding events, feed records, and the Kenya buyers directory.\n\nIdeal for exploring app features or demonstrating at exhibitions.",
+                    "This saves a full pre-demo safety backup in Downloads/PHMS_Backups/, clears active tables cleanly, and loads 35 sample pigs, 5 pens, breeding events, feed records, and demo buyers.\n\nUse Backup & Restore afterward to return everything to your exact real farm.",
                     color = MaterialTheme.colorScheme.onSurface,
                     fontSize = 13.sp
                 )

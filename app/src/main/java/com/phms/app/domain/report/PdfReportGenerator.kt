@@ -127,11 +127,17 @@ object PdfReportGenerator {
         paint.color = Color.rgb(76, 175, 80)
         canvas.drawRect(0f, 100f, 595f, 106f, paint)
 
-        // Title
+        // Title (fit cleanly inside A4 banner width)
         paint.color = Color.WHITE
-        paint.textSize = 22f
         paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        canvas.drawText(farmName, 32f, 42f, paint)
+        paint.textSize = when {
+            farmName.length > 34 -> 17f
+            farmName.length > 24 -> 19f
+            else -> 22f
+        }
+        val titlePaint = android.text.TextPaint(paint)
+        val fittedFarmName = android.text.TextUtils.ellipsize(farmName, titlePaint, 531f, android.text.TextUtils.TruncateAt.END).toString()
+        canvas.drawText(fittedFarmName, 32f, 42f, paint)
 
         paint.textSize = 13f
         paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)

@@ -675,7 +675,7 @@ fun MarketScreen(viewModel: MainViewModel, onStartSale: () -> Unit) {
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.clearAllBuyers(wipeCloud = true)
+                        viewModel.clearAllBuyers(wipeCloud = false)
                         showClearBuyersConfirm = false
                         Toast.makeText(context, "Buyers directory cleared", Toast.LENGTH_SHORT).show()
                     },

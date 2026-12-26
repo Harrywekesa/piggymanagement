@@ -286,7 +286,7 @@ fun OnboardingScreen(viewModel: MainViewModel, navController: NavController) {
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                         ) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                FormField("Farm Name *", farmName, { farmName = it }, placeholder = "e.g. Wekesa Commercial Pig Farm")
+                                FormField("Farm Name *", farmName, { farmName = it.take(50) }, placeholder = "e.g. Wekesa Commercial Pig Farm")
                                 FormField("Farmer / Manager Name", farmerName, { farmerName = it }, placeholder = "e.g. Harrison Wekesa")
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                 Text("Farm Administrative Location (Kenya 47 Counties)", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 13.sp)

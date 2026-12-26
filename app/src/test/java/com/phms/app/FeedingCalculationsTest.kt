@@ -58,14 +58,23 @@ class FeedingCalculationsTest {
         override suspend fun insertStage(stage: GrowthStageEntity): Long = stage.id
         override suspend fun insertStages(stages: List<GrowthStageEntity>) {}
         override suspend fun updateStage(stage: GrowthStageEntity) {}
+        override suspend fun deleteAllStages() {}
         override fun getStageHistoryForPig(pigId: Long): Flow<List<PigStageHistoryEntity>> = flowOf(emptyList())
+        override suspend fun getAllStageHistorySync(): List<PigStageHistoryEntity> = emptyList()
         override suspend fun getStageHistoryById(id: Long): PigStageHistoryEntity? = null
         override suspend fun insertStageHistory(history: PigStageHistoryEntity): Long = 1L
+        override suspend fun insertAllStageHistory(history: List<PigStageHistoryEntity>) {}
         override suspend fun updateStageHistory(history: PigStageHistoryEntity) {}
+        override suspend fun deleteAllStageHistory() {}
         override fun getOccupancyForPen(penId: Long): Flow<List<PenOccupancyHistoryEntity>> = flowOf(emptyList())
+        override suspend fun getAllOccupancyHistorySync(): List<PenOccupancyHistoryEntity> = emptyList()
         override suspend fun insertOccupancy(occupancy: PenOccupancyHistoryEntity): Long = 1L
+        override suspend fun insertAllOccupancyHistory(records: List<PenOccupancyHistoryEntity>) {}
+        override suspend fun deleteAllOccupancyHistory() {}
         override suspend fun getTargetsForStage(stageId: Long): List<GrowthTargetEntity> = emptyList()
+        override suspend fun getAllGrowthTargetsSync(): List<GrowthTargetEntity> = emptyList()
         override suspend fun insertGrowthTargets(targets: List<GrowthTargetEntity>) {}
+        override suspend fun deleteAllGrowthTargets() {}
     }
 
     private class FakeBreedingDao : BreedingDao {
@@ -150,7 +159,9 @@ class FeedingCalculationsTest {
             if (idx >= 0) ingredients[idx] = ingredients[idx].copy(stock_kg = max(0.0, ingredients[idx].stock_kg - deductedKg))
         }
         override fun getAllFormulas(): Flow<List<FeedFormulaEntity>> = flowOf(emptyList())
+        override suspend fun getAllFormulasSync(): List<FeedFormulaEntity> = emptyList()
         override suspend fun insertFormula(formula: FeedFormulaEntity): Long = 1L
+        override suspend fun insertAllFormulas(formulas: List<FeedFormulaEntity>) {}
         override suspend fun deleteAllFormulas() {}
         override fun getAllFeedingLogs(): Flow<List<FeedingLogEntity>> = flowOf(logs)
         override suspend fun getAllFeedingLogsSync(): List<FeedingLogEntity> = logs.toList()
@@ -195,6 +206,9 @@ class FeedingCalculationsTest {
         override suspend fun insertMixedBatch(batch: MixedBatchEntity): Long {
             batches.add(batch)
             return batch.id
+        }
+        override suspend fun insertAllMixedBatches(batches: List<MixedBatchEntity>) {
+            this.batches.addAll(batches)
         }
         override suspend fun updateMixedBatch(batch: MixedBatchEntity) {
             val idx = batches.indexOfFirst { it.id == batch.id }
@@ -472,12 +486,18 @@ class FeedingCalculationsTest {
         override suspend fun insertAllHealthEvents(events: List<HealthEventEntity>) { this.events.addAll(events) }
         override suspend fun deleteAllHealthEvents() { events.clear() }
         override fun getAllSymptoms(): Flow<List<SymptomEntity>> = flowOf(emptyList())
+        override suspend fun getAllSymptomsSync(): List<SymptomEntity> = emptyList()
         override suspend fun getSymptomsSince(startDate: Long): List<SymptomEntity> = emptyList()
         override suspend fun insertSymptom(symptom: SymptomEntity): Long = 1L
+        override suspend fun insertAllSymptoms(symptoms: List<SymptomEntity>) {}
+        override suspend fun deleteAllSymptoms() {}
         override fun getActiveQuarantines(): Flow<List<QuarantineEntity>> = flowOf(emptyList())
+        override suspend fun getAllQuarantinesSync(): List<QuarantineEntity> = emptyList()
         override suspend fun getActiveQuarantineForPig(pigId: Long): QuarantineEntity? = null
         override suspend fun insertQuarantine(quarantine: QuarantineEntity): Long = 1L
+        override suspend fun insertAllQuarantines(quarantines: List<QuarantineEntity>) {}
         override suspend fun clearQuarantine(quarantineId: Long) {}
+        override suspend fun deleteAllQuarantines() {}
     }
 
     private class FakeMarketDao(val sales: MutableList<SaleEntity> = mutableListOf()) : MarketDao {

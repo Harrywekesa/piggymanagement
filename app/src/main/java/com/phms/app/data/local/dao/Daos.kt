@@ -142,9 +142,15 @@ interface GrowthStageDao {
     @Update
     suspend fun updateStage(stage: GrowthStageEntity)
 
+    @Query("DELETE FROM growth_stages")
+    suspend fun deleteAllStages()
+
     // Stage History
     @Query("SELECT * FROM pig_stage_history WHERE pig_id = :pigId ORDER BY promotion_date DESC")
     fun getStageHistoryForPig(pigId: Long): Flow<List<PigStageHistoryEntity>>
+
+    @Query("SELECT * FROM pig_stage_history ORDER BY promotion_date DESC")
+    suspend fun getAllStageHistorySync(): List<PigStageHistoryEntity>
 
     @Query("SELECT * FROM pig_stage_history WHERE id = :id")
     suspend fun getStageHistoryById(id: Long): PigStageHistoryEntity?
@@ -152,22 +158,43 @@ interface GrowthStageDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertStageHistory(history: PigStageHistoryEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAllStageHistory(history: List<PigStageHistoryEntity>)
+
     @Update
     suspend fun updateStageHistory(history: PigStageHistoryEntity)
+
+    @Query("DELETE FROM pig_stage_history")
+    suspend fun deleteAllStageHistory()
 
     // Pen Occupancy
     @Query("SELECT * FROM pen_occupancy_history WHERE pen_id = :penId ORDER BY start_date DESC")
     fun getOccupancyForPen(penId: Long): Flow<List<PenOccupancyHistoryEntity>>
 
+    @Query("SELECT * FROM pen_occupancy_history ORDER BY start_date DESC")
+    suspend fun getAllOccupancyHistorySync(): List<PenOccupancyHistoryEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertOccupancy(occupancy: PenOccupancyHistoryEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAllOccupancyHistory(records: List<PenOccupancyHistoryEntity>)
+
+    @Query("DELETE FROM pen_occupancy_history")
+    suspend fun deleteAllOccupancyHistory()
 
     // Growth Targets
     @Query("SELECT * FROM growth_targets WHERE stage_id = :stageId ORDER BY week_number ASC")
     suspend fun getTargetsForStage(stageId: Long): List<GrowthTargetEntity>
 
+    @Query("SELECT * FROM growth_targets ORDER BY id ASC")
+    suspend fun getAllGrowthTargetsSync(): List<GrowthTargetEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertGrowthTargets(targets: List<GrowthTargetEntity>)
+
+    @Query("DELETE FROM growth_targets")
+    suspend fun deleteAllGrowthTargets()
 }
 
 @Dao
@@ -197,8 +224,14 @@ interface FeedDao {
     @Query("SELECT * FROM feed_formulas ORDER BY name ASC")
     fun getAllFormulas(): Flow<List<FeedFormulaEntity>>
 
+    @Query("SELECT * FROM feed_formulas ORDER BY name ASC")
+    suspend fun getAllFormulasSync(): List<FeedFormulaEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertFormula(formula: FeedFormulaEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAllFormulas(formulas: List<FeedFormulaEntity>)
 
     @Query("DELETE FROM feed_formulas")
     suspend fun deleteAllFormulas()
@@ -283,6 +316,9 @@ interface MixedBatchDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMixedBatch(batch: MixedBatchEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAllMixedBatches(batches: List<MixedBatchEntity>)
+
     @Update
     suspend fun updateMixedBatch(batch: MixedBatchEntity)
 
@@ -332,15 +368,27 @@ interface HealthDao {
     @Query("SELECT * FROM symptoms ORDER BY date DESC")
     fun getAllSymptoms(): Flow<List<SymptomEntity>>
 
+    @Query("SELECT * FROM symptoms ORDER BY date DESC")
+    suspend fun getAllSymptomsSync(): List<SymptomEntity>
+
     @Query("SELECT * FROM symptoms WHERE date >= :startDate ORDER BY date DESC")
     suspend fun getSymptomsSince(startDate: Long): List<SymptomEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSymptom(symptom: SymptomEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAllSymptoms(symptoms: List<SymptomEntity>)
+
+    @Query("DELETE FROM symptoms")
+    suspend fun deleteAllSymptoms()
+
     // Quarantine
     @Query("SELECT * FROM quarantine WHERE status = 'Active' ORDER BY start_date DESC")
     fun getActiveQuarantines(): Flow<List<QuarantineEntity>>
+
+    @Query("SELECT * FROM quarantine ORDER BY start_date DESC")
+    suspend fun getAllQuarantinesSync(): List<QuarantineEntity>
 
     @Query("SELECT * FROM quarantine WHERE pig_id = :pigId AND status = 'Active' LIMIT 1")
     suspend fun getActiveQuarantineForPig(pigId: Long): QuarantineEntity?
@@ -348,8 +396,14 @@ interface HealthDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertQuarantine(quarantine: QuarantineEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAllQuarantines(quarantines: List<QuarantineEntity>)
+
     @Query("UPDATE quarantine SET status = 'Cleared' WHERE id = :quarantineId")
     suspend fun clearQuarantine(quarantineId: Long)
+
+    @Query("DELETE FROM quarantine")
+    suspend fun deleteAllQuarantines()
 }
 
 @Dao

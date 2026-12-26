@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phms.app.R
@@ -117,12 +118,23 @@ fun PiggishSplashScreen(
 
             Spacer(Modifier.height(18.dp))
 
+            val displayFarmName = farmName.ifBlank { "Homes Best" }
             Text(
-                text = farmName.ifBlank { "Homes Best" },
+                text = displayFarmName,
                 color = MaterialTheme.colorScheme.onBackground,
-                fontSize = 26.sp,
+                fontSize = when {
+                    displayFarmName.length > 28 -> 20.sp
+                    displayFarmName.length > 20 -> 23.sp
+                    else -> 26.sp
+                },
+                lineHeight = 28.sp,
                 fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
             )
 
             Spacer(Modifier.height(4.dp))
